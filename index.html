@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>RadhaKrishna — Living Canvas</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23120b0f'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%23f0bc74'/%3E%3Ccircle cx='16' cy='16' r='4' fill='%234a2614'/%3E%3Ccircle cx='18' cy='14' r='1.6' fill='%23fff6e8'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="mode-ascii">
+  <div id="stage-wrap" class="stage-wrap">
+    <canvas id="displayCanvas" aria-label="Animated RadhaKrishna artwork"></canvas>
+    <canvas id="overlayCanvas" aria-hidden="true"></canvas>
+  </div>
+
+  <!-- Drag & Drop feedback veil -->
+  <div id="dropVeil" class="drop-veil" hidden>
+    <div class="drop-card">
+      <div class="drop-title">Drop an image to animate</div>
+      <div class="drop-sub">Loaded locally in your browser — never uploaded</div>
+    </div>
+  </div>
+
+  <!-- Subtle dismissible startup hint bar -->
+  <div id="hintBar" class="hint-bar" role="status">
+    <span class="hint-dot" aria-hidden="true"></span>
+    <span>Photo loaded locally. Press <kbd>C</kbd> (or click <strong>Calibrate</strong>) to align eyes and protect Krishna's crown for blinking &amp; gaze tracking.</span>
+    <button id="dismissHintBtn" class="hint-close" type="button" title="Dismiss hint" aria-label="Dismiss hint">&times;</button>
+  </div>
+
+  <!-- UI Hidden pill indicator -->
+  <button id="uiHiddenBadge" class="ui-hidden-badge" type="button" hidden>UI hidden &middot; Press <kbd>H</kbd> to show</button>
+
+  <!-- Calibrate side panel -->
+  <aside id="calibratePanel" class="floating-panel calibrate-panel" hidden aria-label="Calibration controls">
+    <div class="panel-header">
+      <div>
+        <h2>Calibrate Eyes &amp; Mask</h2>
+        <p class="panel-sub" id="calImageInfo">720 &times; 404 px</p>
+      </div>
+      <button id="closeCalBtn" class="icon-btn" type="button" title="Close Calibrate [C]">&times;</button>
+    </div>
+
+    <div class="cal-section">
+      <div class="section-label">Tool Mode</div>
+      <div class="seg-row" role="radiogroup" aria-label="Calibration tool">
+        <button class="seg-btn active" type="button" data-cal-tool="handles">Eye Handles</button>
+        <button class="seg-btn" type="button" data-cal-tool="paint">Paint Mask</button>
+        <button class="seg-btn" type="button" data-cal-tool="erase">Erase Mask</button>
+      </div>
+    </div>
+
+    <div class="cal-section" id="brushControls">
+      <label class="slider-row">
+        <span>Brush Size</span>
+        <output id="brushSizeVal">18 px</output>
+      </label>
+      <input id="brushSize" type="range" min="4" max="70" step="1" value="18">
+      <div class="btn-row">
+        <button id="clearMaskBtn" class="mini-btn" type="button">Clear Mask</button>
+        <button id="restoreCrownMaskBtn" class="mini-btn" type="button">Default Crown Mask</button>
+      </div>
+    </div>
+
+    <div class="cal-section">
+      <div class="legend-grid">
+        <span><i class="swatch dot-left"></i>Left eye contour</span>
+        <span><i class="swatch dot-right"></i>Right eye contour</span>
+        <span><i class="swatch dot-iris"></i>Iris center / ring</span>
+        <span><i class="swatch dot-skin"></i>Safe skin patch</span>
+        <span><i class="swatch dot-mask"></i>Protect mask</span>
+      </div>
+      <p class="help-tip">Keep each safe skin box on smooth peach-pink eyelid skin <em>below</em> the eyebrow. Paint the Protect Mask over Krishna's crown, peacock feather, and hair.</p>
+    </div>
+
+    <div class="cal-section cal-swatches" id="calSwatches">
+      <div class="swatch-pair">
+        <span class="rgb-chip" id="calSwatchLeft"></span>
+        <div>
+          <div class="swatch-title">Left Lid Skin</div>
+          <div class="swatch-rgb" id="calRgbLeft">—</div>
+        </div>
+      </div>
+      <div class="swatch-pair">
+        <span class="rgb-chip" id="calSwatchRight"></span>
+        <div>
+          <div class="swatch-title">Right Lid Skin</div>
+          <div class="swatch-rgb" id="calRgbRight">—</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="cal-section">
+      <div class="btn-row">
+        <button id="calTestBlinkBtn" class="mini-btn accent" type="button">Test Blink</button>
+        <button id="resetCalBtn" class="mini-btn" type="button">Reset Alignment</button>
+      </div>
+      <div class="btn-row">
+        <button id="exportCalBtn" class="mini-btn" type="button">Export Calibration JSON</button>
+        <button id="importCalBtn" class="mini-btn" type="button">Import Calibration JSON</button>
+      </div>
+    </div>
+
+    <div class="cal-footer" id="calSaveStatus">Auto-saved locally</div>
+  </aside>
+
+  <!-- Tune drawer -->
+  <aside id="tunePanel" class="floating-panel tune-panel" hidden aria-label="Tuning controls">
+    <div class="panel-header">
+      <div>
+        <h2>Tune Parameters</h2>
+        <p class="panel-sub">Real-time motion &amp; renderer controls</p>
+      </div>
+      <button id="closeTuneBtn" class="icon-btn" type="button" title="Close Tune">&times;</button>
+    </div>
+
+    <div class="tune-group">
+      <div class="section-label">Numbers / ASCII &amp; Dots</div>
+
+      <label class="slider-row"><span>Density / Gap</span><output id="asciiGapVal">1.00</output></label>
+      <input id="asciiGap" type="range" min="0.7" max="1.8" step="0.05" value="1.0">
+
+      <label class="slider-row"><span>Glyph / Dot Size</span><output id="glyphSizeVal">8 px</output></label>
+      <input id="glyphSize" type="range" min="5" max="18" step="1" value="8">
+
+      <label class="slider-row"><span>Brightness</span><output id="brightnessVal">1.08</output></label>
+      <input id="brightness" type="range" min="0.5" max="1.8" step="0.02" value="1.08">
+
+      <label class="slider-row"><span>Contrast</span><output id="contrastVal">1.22</output></label>
+      <input id="contrast" type="range" min="0.5" max="2.4" step="0.02" value="1.22">
+
+      <label class="slider-row"><span>Gamma</span><output id="gammaVal">0.95</output></label>
+      <input id="gamma" type="range" min="0.5" max="2.2" step="0.05" value="0.95">
+
+      <label class="slider-row"><span>Black Cutoff</span><output id="blackCutoffVal">18</output></label>
+      <input id="blackCutoff" type="range" min="0" max="120" step="1" value="18">
+
+      <label class="select-row">
+        <span>Character Set</span>
+        <select id="charsetPreset">
+          <option value="017?">017? (Matrix)</option>
+          <option value=" .:-=+*#%@">Classic ASCII</option>
+          <option value="RADHAKRISHNA ">Devotional Text</option>
+          <option value="custom">Custom&hellip;</option>
+        </select>
+      </label>
+
+      <input id="customCharset" class="text-input" type="text" value="017?" maxlength="64" placeholder="Enter custom characters..." hidden>
+
+      <label class="toggle-row">
+        <span>Animate-on-Refresh Intro</span>
+        <input id="animateOnRefresh" type="checkbox" checked>
+      </label>
+    </div>
+
+    <div class="tune-group">
+      <div class="section-label">Eyes &amp; Atmosphere</div>
+
+      <label class="slider-row"><span>Blink Speed</span><output id="blinkSpeedVal">1.00&times;</output></label>
+      <input id="blinkSpeed" type="range" min="0.4" max="2.2" step="0.05" value="1.0">
+
+      <label class="slider-row"><span>Blink Interval</span><output id="blinkIntervalVal">4.2 s</output></label>
+      <input id="blinkInterval" type="range" min="1.5" max="10" step="0.1" value="4.2">
+
+      <label class="toggle-row">
+        <span>Cursor Gaze Tracking</span>
+        <input id="gazeEnabled" type="checkbox" checked>
+      </label>
+
+      <label class="slider-row"><span>Gaze Strength</span><output id="gazeStrengthVal">100%</output></label>
+      <input id="gazeStrength" type="range" min="0" max="150" step="5" value="100">
+
+      <label class="slider-row"><span>Eyelid Shading</span><output id="eyelidShadingVal">100%</output></label>
+      <input id="eyelidShading" type="range" min="0" max="150" step="5" value="100">
+
+      <label class="slider-row"><span>Petals Amount</span><output id="petalsAmountVal">14</output></label>
+      <input id="petalsAmount" type="range" min="0" max="45" step="1" value="14">
+
+      <label class="slider-row"><span>Sparkle</span><output id="sparkleAmountVal">75%</output></label>
+      <input id="sparkleAmount" type="range" min="0" max="150" step="5" value="75">
+
+      <button id="tuneManualBlinkBtn" class="mini-btn accent full-btn" type="button">Manual Blink [Space]</button>
+    </div>
+  </aside>
+
+  <!-- Toast notification -->
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <!-- Minimal floating bottom toolbar -->
+  <nav id="toolbar" class="toolbar" aria-label="Controls">
+    <button id="loadImageBtn" class="tb-btn" type="button" title="Load a local image (or drag and drop anywhere)">
+      <span class="tb-icon" aria-hidden="true">&#8679;</span><span>Load Image</span>
+    </button>
+    <button id="resetDefaultBtn" class="tb-btn" type="button" title="Reset back to default assets/radha_krishna.jpg">
+      <span>Reset Default</span>
+    </button>
+
+    <div class="tb-divider" aria-hidden="true"></div>
+
+    <div class="tb-group" role="radiogroup" aria-label="Render style">
+      <button class="tb-seg active" type="button" data-style="ascii">Numbers/ASCII</button>
+      <button class="tb-seg" type="button" data-style="dots">Dots</button>
+      <button class="tb-seg" type="button" data-style="color">Full Color</button>
+    </div>
+
+    <div class="tb-divider" aria-hidden="true"></div>
+
+    <button id="replayBtn" class="tb-btn" type="button" title="Replay reveal (ASCII/Dots) or manual blink (Full Color) [R]">
+      <span>Replay</span><kbd>R</kbd>
+    </button>
+    <button id="calibrateBtn" class="tb-btn" type="button" title="Open interactive eye & mask calibration [C]">
+      <span>Calibrate</span><kbd>C</kbd>
+    </button>
+    <button id="debugBtn" class="tb-btn" type="button" title="Toggle debug visualization overlay [D]">
+      <span>Debug</span><kbd>D</kbd>
+    </button>
+    <button id="darkBtn" class="tb-btn" type="button" title="Boost pure-black background and contrast for ASCII/Dots">
+      <span>Dark</span>
+    </button>
+    <button id="tuneBtn" class="tb-btn" type="button" title="Open parameter tuning drawer">
+      <span>Tune</span>
+    </button>
+
+    <div class="tb-divider" aria-hidden="true"></div>
+
+    <button id="exportPngBtn" class="tb-btn" type="button" title="Export clean high-resolution PNG snapshot [S]">
+      <span>Export PNG</span><kbd>S</kbd>
+    </button>
+    <button id="recordBtn" class="tb-btn tb-rec" type="button" title="Record WebM video from canvas">
+      <span class="rec-dot" aria-hidden="true"></span>
+      <span id="recordLabel">Record WebM</span>
+    </button>
+  </nav>
+
+  <!-- Hidden file inputs -->
+  <input id="imageFileInput" type="file" accept="image/*" hidden>
+  <input id="calFileInput" type="file" accept="application/json,.json" hidden>
+
+  <script src="default_image.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
