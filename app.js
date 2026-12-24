@@ -202,6 +202,11 @@
   const gazeEnabledLabel = document.getElementById('gazeEnabledLabel');
   const autoDetectBtn = document.getElementById('autoDetectBtn');
   const hoverEffectSelect = document.getElementById('hoverEffect');
+  const framingModeSelect = document.getElementById('framingMode');
+  const scanlineModeInput = document.getElementById('scanlineMode');
+  const applyClearPresetBtn = document.getElementById('applyClearPresetBtn');
+  const autoHideUiInput = document.getElementById('autoHideUi');
+  const toolbarEl = document.getElementById('toolbar');
 
   /* =========================================================================
    * Offscreen Native-Resolution Canvases (Stage 1)
@@ -231,6 +236,12 @@
   const gridCacheCanvas = document.createElement('canvas');
   const gridCacheCtx = gridCacheCanvas.getContext('2d', { alpha: false });
 
+  // Tiny multi-tap offscreen buffers for ~0.15 ms Retina-style optical screen bloom
+  const bloomCanvasA = document.createElement('canvas');
+  const bloomCtxA = bloomCanvasA.getContext('2d', { alpha: false });
+  const bloomCanvasB = document.createElement('canvas');
+  const bloomCtxB = bloomCanvasB.getContext('2d', { alpha: false });
+
   /* =========================================================================
    * Application State
    * ========================================================================= */
@@ -254,6 +265,9 @@
     brushSize: 18, // in native image pixels
     debug: false,
     uiHidden: false,
+    autoHideUi: true,
+    uiAutoHidden: false,
+    pointerOverUi: false,
 
     // Tuning sliders
     blinkEnabled: true,
@@ -265,17 +279,20 @@
     petalsAmount: 14,
     sparkleAmount: 0.75,
     asciiGap: 1.0,
-    glyphSize: 8,
-    fillBoldness: 1.24,
-    brightness: 1.32,
-    contrast: 1.06,
-    gamma: 1.15,
-    blackCutoff: 16,
-    charsetPreset: '017?89',
-    customCharset: '017?89',
+    glyphSize: 6,
+    fillBoldness: 1.16,
+    bloomAmount: 0.46,
+    brightness: 1.44,
+    contrast: 1.26,
+    gamma: 1.18,
+    blackCutoff: 24,
+    framingMode: 'full', // 'full' | 'closeup'
+    scanlineMode: true,
+    charsetPreset: ' -+17?0',
+    customCharset: ' -+17?0',
 
     // Interactive cursor hover effect
-    hoverEffect: 'ripple', // 'off' | 'ripple' | 'magnet' | 'glow' | 'swirl'
+    hoverEffect: 'bubble', // 'off' | 'bubble' | 'ripple' | 'magnet' | 'glow' | 'swirl'
     hoverRadius: 120,
     hoverStrength: 0.75,
 
@@ -337,6 +354,7 @@
     dpr: 1,
     asciiDpr: 1,
     drawRect: { x: 0, y: 0, w: 1280, h: 720 },
+    cropNorm: { x: 0, y: 0, w: 1, h: 1 },
 
     // Performance stats
     fps: 60,
@@ -521,7 +539,7 @@
     // Draw feathered soft-edge mask polygons onto maskCanvas
     maskCtx.save();
     maskCtx.fillStyle = '#ffffff';
-    try { maskCtx.filter = 'blur(1.4px)'; } catch (_) {}
+    try { maskCtx.filter = 'blur(1.4px)'; } catch (_) { }
     for (const poly of polys) {
       maskCtx.beginPath();
       for (let i = 0; i < poly.length; i++) {
@@ -1591,11 +1609,11 @@
     const gazeShiftThreshold = 0.008;
     const blinkThreshold = 0.002;
     const gazeChanged = Math.abs(gx - state.lastStageGazeX) > gazeShiftThreshold ||
-                        Math.abs(gy - state.lastStageGazeY) > gazeShiftThreshold;
+      Math.abs(gy - state.lastStageGazeY) > gazeShiftThreshold;
     const blinkChanged = Math.abs(bL - state.lastStageBlinkL) > blinkThreshold ||
-                         Math.abs(bR - state.lastStageBlinkR) > blinkThreshold ||
-                         (bL <= blinkThreshold && state.lastStageBlinkL > blinkThreshold) ||
-                         (bR <= blinkThreshold && state.lastStageBlinkR > blinkThreshold);
+      Math.abs(bR - state.lastStageBlinkR) > blinkThreshold ||
+      (bL <= blinkThreshold && state.lastStageBlinkL > blinkThreshold) ||
+      (bR <= blinkThreshold && state.lastStageBlinkR > blinkThreshold);
 
     if (!state.stageDirty && !gazeChanged && !blinkChanged) {
       return false;
@@ -1951,11 +1969,11 @@
     const lut = mosaicEngine.toneLut;
     for (let i = 0; i < 256; i++) {
       let y = i / 255;
-      // Shape scalar luminance (gamma > 1 lifts midtones, preserving R:G:B hue ratio!)
+      // Shape scalar luminance (gamma > 1 lifts midtones, keeping exact R:G:B hue ratio!)
       y = Math.pow(y, invGamma);
-      // Contrast pivoted cleanly around 0.5 in luminance space
-      y = clamp((y - 0.5) * contrast + 0.5, 0, 1);
-      // Brightness scales luminance cleanly (clamped uniformly later by max-channel ratio)
+      // Contrast pivoted cleanly around 0.46 so jet-black lashes deepen while white sclera pops!
+      y = clamp((y - 0.46) * contrast + 0.46, 0, 1);
+      // Brightness scales luminance uniformly (clamped later by max-channel ratio for 0° hue shift)
       lut[i] = y * bright;
     }
     return true;
@@ -1963,7 +1981,32 @@
 
   function activeCharset() {
     const raw = state.charsetPreset === 'custom' ? state.customCharset : state.charsetPreset;
-    return raw && raw.length ? raw : '017?89';
+    return raw && raw.length ? raw : ' -+17?0';
+  }
+
+  function isLuminanceRamp(chars) {
+    if (state.charsetPreset === ' -+17?0' || state.charsetPreset === ' .:-=+1?70' || state.charsetPreset === ' .:-=+*#%@') {
+      return true;
+    }
+    // Any custom ramp starting with a space is treated as dark-to-bright luminance ramp
+    return state.charsetPreset === 'custom' && chars.length >= 3 && chars[0] === ' ';
+  }
+
+  // Smooth monotonic glyph selection — NO checkerboard/zebra noise on flat skin or sclera!
+  function pickGlyphIndex(lum, r, c, chars, lumRamp) {
+    const charLen = chars.length;
+    if (charLen <= 1) return 0;
+    if (lumRamp) {
+      // Deep shadows (< cutoff) are already skipped by mapCellColor; map visible range across non-space chars
+      // so dark hair curls render as crisp '-' scanlines and bright sclera whites render as solid '0's!
+      const startIdx = chars[0] === ' ' ? 1 : 0;
+      const span = Math.max(1, charLen - startIdx);
+      const effCut = state.blackCutoff + (state.darkBoost ? 28 : 0);
+      const norm = clamp((lum - effCut) / Math.max(40, 226 - effCut), 0, 1);
+      // Slight gamma lift spreads warm skin cleanly over '1'/'7'/'?' while reserving '0' for highlights & sclera
+      return clamp(startIdx + Math.floor(Math.pow(norm, 1.04) * span), startIdx, charLen - 1);
+    }
+    return (r * 3 + c + (lum > 185 ? 1 : 0)) % charLen;
   }
 
   function computeEyeCellRects() {
@@ -1971,6 +2014,7 @@
     const cols = mosaicEngine.cols;
     const rows = mosaicEngine.rows;
     if (!cols || !rows) return rects;
+    const cn = state.cropNorm;
     const padX = Math.max(3, Math.ceil(cols * 0.015));
     const padY = Math.max(3, Math.ceil(rows * 0.025));
 
@@ -1983,17 +2027,21 @@
       let maxY = Math.max(e.outer.y, e.inner.y, e.iris.y + e.iris.r * 1.4);
       for (const p of e.upper) { minY = Math.min(minY, p.y - 0.032); maxY = Math.max(maxY, p.y); }
       for (const p of e.lower) { maxY = Math.max(maxY, p.y + 0.025); }
-      const c0 = clamp(Math.floor(minX * cols) - padX, 0, cols - 1);
-      const c1 = clamp(Math.ceil(maxX * cols) + padX, 0, cols - 1);
-      const r0 = clamp(Math.floor(minY * rows) - padY, 0, rows - 1);
-      const r1 = clamp(Math.ceil(maxY * rows) + padY, 0, rows - 1);
+      const u0 = (minX - cn.x) / cn.w;
+      const u1 = (maxX - cn.x) / cn.w;
+      const v0 = (minY - cn.y) / cn.h;
+      const v1 = (maxY - cn.y) / cn.h;
+      const c0 = clamp(Math.floor(u0 * cols) - padX, 0, cols - 1);
+      const c1 = clamp(Math.ceil(u1 * cols) + padX, 0, cols - 1);
+      const r0 = clamp(Math.floor(v0 * rows) - padY, 0, rows - 1);
+      const r1 = clamp(Math.ceil(v1 * rows) + padY, 0, rows - 1);
       rects.push([c0, r0, c1, r1]);
     }
     return rects;
   }
 
-  function buildGlyphAtlas(cellW, cellH, chars, fillBoldness, isDots) {
-    const key = `${cellW}x${cellH}:${fillBoldness.toFixed(2)}:${isDots ? 'dots' : chars}`;
+  function buildGlyphAtlas(cellW, cellH, chars, fillBoldness, isDots, scanlineMode) {
+    const key = `${cellW}x${cellH}:${fillBoldness.toFixed(2)}:${isDots ? 'dots' : (scanlineMode ? 'sl:' : 'bl:') + chars}`;
     if (mosaicEngine.atlasKey === key && (isDots ? mosaicEngine.dotMasks.length : mosaicEngine.glyphs.length)) {
       return false;
     }
@@ -2034,7 +2082,8 @@
       return true;
     }
 
-    // Supersampled (2x) bold monospace glyph alpha atlas — eliminates empty ascender/descender gaps!
+    // Supersampled (2x) crisp monospace glyph atlas
+    // Scanline Ribbon Mode: slightly wider horizontal ribbon fill + thin clean dark vertical row gap
     const ss = 2;
     const sw = cellW * ss;
     const sh = cellH * ss;
@@ -2043,15 +2092,17 @@
     tmp.height = sh;
     const tctx = tmp.getContext('2d', { willReadFrequently: true });
 
-    // Digits & uppercase glyphs only occupy ~70% of font em-height, so size up cleanly to fill the cell
-    const fontScale = clamp(1.0 + (fillBoldness - 1.0) * 0.24, 0.84, 1.22);
-    const fontPx = Math.max(9, Math.round(Math.min(sh * 1.24, sw * 1.56) * fontScale));
-    const weight = fillBoldness >= 0.80 ? 800 : 700;
-    const strokeW = fillBoldness > 0.78
-      ? Math.min(sw * 0.16, (fillBoldness - 0.72) * ss * Math.max(0.75, cellW * 0.13))
-      : 0;
-    // Slight gamma crispness on anti-aliased edges boosts perceived brightness without destroying counters
-    const alphaExp = clamp(1.0 - (fillBoldness - 0.85) * 0.45, 0.56, 1.0);
+    const scaleX = scanlineMode ? clamp(1.16 + (fillBoldness - 1.0) * 0.20, 0.98, 1.34) : 1.0;
+    const scaleY = scanlineMode ? 0.90 : 1.0;
+    const fontScale = scanlineMode
+      ? clamp(1.04 + (fillBoldness - 1.0) * 0.22, 0.88, 1.24)
+      : clamp(1.0 + (fillBoldness - 1.0) * 0.24, 0.84, 1.22);
+    const fontPx = Math.max(9, Math.round(Math.min(sh * 1.22, sw * 1.54) * fontScale));
+    const weight = fillBoldness >= 0.78 ? 800 : 700;
+    const strokeW = scanlineMode
+      ? (fillBoldness > 0.96 ? Math.min(sw * 0.13, (fillBoldness - 0.90) * ss * Math.max(0.65, cellW * 0.11)) : 0)
+      : (fillBoldness > 0.78 ? Math.min(sw * 0.16, (fillBoldness - 0.72) * ss * Math.max(0.75, cellW * 0.13)) : 0);
+    const alphaExp = clamp(1.0 - (fillBoldness - 0.84) * 0.50, 0.52, 1.0);
 
     const masks = new Array(chars.length);
     let covSum = 0;
@@ -2062,6 +2113,10 @@
       const mask = new Uint8Array(cellW * cellH);
       if (ch !== ' ') {
         tctx.clearRect(0, 0, sw, sh);
+        tctx.save();
+        // Clean horizontal scanline ribbon scaling (keeps crisp row gap in Scanline mode!)
+        tctx.translate(sw * 0.5, sh * 0.50);
+        tctx.scale(scaleX, scaleY);
         tctx.font = `${weight} ${fontPx}px "Cascadia Mono", "Consolas", "SF Mono", "Courier New", monospace`;
         tctx.textAlign = 'center';
         tctx.textBaseline = 'middle';
@@ -2069,14 +2124,14 @@
         tctx.lineJoin = 'round';
         tctx.lineCap = 'round';
 
-        const mx = sw * 0.5;
-        const my = sh * 0.56;
+        const my = scanlineMode ? sh * 0.03 : sh * 0.06;
         if (strokeW > 0.05) {
           tctx.strokeStyle = '#ffffff';
           tctx.lineWidth = strokeW;
-          tctx.strokeText(ch, mx, my);
+          tctx.strokeText(ch, 0, my);
         }
-        tctx.fillText(ch, mx, my);
+        tctx.fillText(ch, 0, my);
+        tctx.restore();
 
         const img = tctx.getImageData(0, 0, sw, sh).data;
         let filled = 0;
@@ -2087,12 +2142,16 @@
             const x0 = x * 2;
             const x1 = x0 + 1;
             const aSum = img[(y0 * sw + x0) * 4 + 3] +
-                         img[(y0 * sw + x1) * 4 + 3] +
-                         img[(y1 * sw + x0) * 4 + 3] +
-                         img[(y1 * sw + x1) * 4 + 3];
+              img[(y0 * sw + x1) * 4 + 3] +
+              img[(y1 * sw + x0) * 4 + 3] +
+              img[(y1 * sw + x1) * 4 + 3];
             let a = aSum * 0.25;
             if (a > 0 && alphaExp < 0.99) {
               a = Math.pow(a / 255, alphaExp) * 255;
+            }
+            // In scanline mode, keep top row cleaner when cellH >= 7 for distinct horizontal scanline rhythm
+            if (scanlineMode && cellH >= 7 && y === cellH - 1 && ch !== '0') {
+              a *= 0.35;
             }
             const ai = clamp(Math.round(a), 0, 255);
             mask[y * cellW + x] = ai;
@@ -2114,10 +2173,10 @@
     const isDots = state.style === 'dots';
     const baseStep = Math.max(4, state.glyphSize * state.asciiGap);
     const cellWcss = baseStep;
-    const cellHcss = isDots ? baseStep : baseStep * 1.12;
-    // Crisp responsive grid density (160–200 columns on standard displays, adjustable via slider)
-    const maxCols = 200;
-    const maxRows = 135;
+    const cellHcss = isDots ? baseStep : (state.scanlineMode ? baseStep * 1.18 : baseStep * 1.12);
+    // Crisp high-detail grid density (up to 220 cols for sharp eyes & lashes while staying 60 FPS!)
+    const maxCols = 220;
+    const maxRows = 150;
     const cols = clamp(Math.floor(dr.w / cellWcss), 24, maxCols);
     const rows = clamp(Math.floor(dr.h / cellHcss), 16, maxRows);
 
@@ -2127,7 +2186,7 @@
     const pixCellW = Math.max(3, Math.ceil(bufW / cols));
     const pixCellH = Math.max(3, Math.ceil(bufH / rows));
 
-    const gridKey = `${cols}x${rows}:${bufW}x${bufH}:${Math.round(dr.x)}:${Math.round(dr.y)}:${state.style}`;
+    const gridKey = `${cols}x${rows}:${bufW}x${bufH}:${Math.round(dr.x)}:${Math.round(dr.y)}:${state.style}:${state.framingMode}:${state.scanlineMode ? 1 : 0}`;
     const changedGrid = particleSys.key !== gridKey || !particleSys.tx;
 
     if (changedGrid) {
@@ -2210,7 +2269,7 @@
       mosaicEngine.fullDirty = true;
     }
 
-    const atlasChanged = buildGlyphAtlas(pixCellW, pixCellH, activeCharset(), state.fillBoldness, isDots);
+    const atlasChanged = buildGlyphAtlas(pixCellW, pixCellH, activeCharset(), state.fillBoldness, isDots, state.scanlineMode);
     if (atlasChanged) {
       mosaicEngine.fullDirty = true;
     }
@@ -2399,6 +2458,47 @@
 
   const tmpRgb = [0, 0, 0];
 
+  function sampleStageDownsampled(cols, rows) {
+    const cn = state.cropNorm;
+    const sx = cn.x * state.natW;
+    const sy = cn.y * state.natH;
+    const sw = Math.max(1, cn.w * state.natW);
+    const sh = Math.max(1, cn.h * state.natH);
+    sampleCtx.drawImage(stageCanvas, sx, sy, sw, sh, 0, 0, cols, rows);
+    return sampleCtx.getImageData(0, 0, cols, rows).data;
+  }
+
+  // Ultra-fast Retina-style optical screen bloom (~0.15 ms using 2 tiny downsampled passes, zero shadowBlur!)
+  function compositeOpticalBloom(ctx, dr) {
+    const bloom = state.bloomAmount;
+    if (bloom <= 0.01) return;
+    const bw1 = Math.max(32, Math.round(dr.w * 0.28));
+    const bh1 = Math.max(20, Math.round(dr.h * 0.28));
+    const bw2 = Math.max(20, Math.round(dr.w * 0.14));
+    const bh2 = Math.max(12, Math.round(dr.h * 0.14));
+    if (bloomCanvasA.width !== bw1 || bloomCanvasA.height !== bh1) {
+      bloomCanvasA.width = bw1;
+      bloomCanvasA.height = bh1;
+    }
+    if (bloomCanvasB.width !== bw2 || bloomCanvasB.height !== bh2) {
+      bloomCanvasB.width = bw2;
+      bloomCanvasB.height = bh2;
+    }
+    bloomCtxA.imageSmoothingEnabled = true;
+    bloomCtxA.drawImage(gridCacheCanvas, 0, 0, bw1, bh1);
+    bloomCtxB.imageSmoothingEnabled = true;
+    bloomCtxB.drawImage(bloomCanvasA, 0, 0, bw2, bh2);
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+    ctx.imageSmoothingEnabled = true;
+    ctx.globalAlpha = clamp(bloom * 0.44, 0, 0.58);
+    ctx.drawImage(bloomCanvasA, dr.x, dr.y, dr.w, dr.h);
+    ctx.globalAlpha = clamp(bloom * 0.36, 0, 0.48);
+    ctx.drawImage(bloomCanvasB, dr.x, dr.y, dr.w, dr.h);
+    ctx.restore();
+  }
+
   function paintBaseCellRegion(c0, r0, c1, r1, isDots, chars, cutoff, lut, dst) {
     const cols = mosaicEngine.cols;
     const bufW = mosaicEngine.bufW;
@@ -2408,8 +2508,7 @@
     const cellX = mosaicEngine.cellX;
     const cellY = mosaicEngine.cellY;
     const pixels = mosaicEngine.samplePixels;
-    const isClassicRamp = state.charsetPreset === ' .:-=+*#%@';
-    const charLen = chars.length;
+    const lumRamp = isLuminanceRamp(chars);
     const glyphs = mosaicEngine.glyphs;
     const dotMasks = mosaicEngine.dotMasks;
     const dotMaxIdx = dotMasks.length - 1;
@@ -2437,9 +2536,7 @@
           mask = dotMasks[li];
         } else {
           const lum = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
-          const ci = isClassicRamp
-            ? clamp(Math.floor((lum / 255) * (charLen - 1)), 0, charLen - 1)
-            : (r * 3 + c + (lum > 185 ? 1 : 0)) % charLen;
+          const ci = pickGlyphIndex(lum, r, c, chars, lumRamp);
           if (chars[ci] === ' ') continue;
           mask = glyphs[ci];
         }
@@ -2501,9 +2598,8 @@
     let cellsDrawn = 0;
 
     if (needFull) {
-      // Hardware-accelerated downsample of Stage 1 -> tiny (cols x rows) canvas
-      sampleCtx.drawImage(stageCanvas, 0, 0, cols, rows);
-      mosaicEngine.samplePixels = sampleCtx.getImageData(0, 0, cols, rows).data;
+      // Hardware-accelerated downsample of Stage 1 (respecting Full / Close-Up cropRect)
+      mosaicEngine.samplePixels = sampleStageDownsampled(cols, rows);
       cellsDrawn += paintBaseCellRegion(0, 0, cols - 1, rows - 1, isDots, chars, cutoff, lut, mosaicEngine.basePixels);
       mosaicEngine.displayPixels.set(mosaicEngine.basePixels);
       mosaicEngine.fullDirty = false;
@@ -2511,8 +2607,7 @@
       dirtyBasePixelRect = [0, 0, bufW, bufH];
       state.lastCacheStatus = 'FULL';
     } else if (needEyesOnly) {
-      sampleCtx.drawImage(stageCanvas, 0, 0, cols, rows);
-      mosaicEngine.samplePixels = sampleCtx.getImageData(0, 0, cols, rows).data;
+      mosaicEngine.samplePixels = sampleStageDownsampled(cols, rows);
       let uPx0 = bufW, uPy0 = bufH, uPx1 = 0, uPy1 = 0;
       for (const [c0, r0, c1, r1] of mosaicEngine.eyeRects) {
         cellsDrawn += paintBaseCellRegion(c0, r0, c1, r1, isDots, chars, cutoff, lut, mosaicEngine.basePixels);
@@ -2544,8 +2639,7 @@
       const glyphs = mosaicEngine.glyphs;
       const dotMasks = mosaicEngine.dotMasks;
       const dotMaxIdx = dotMasks.length - 1;
-      const charLen = chars.length;
-      const isClassicRamp = state.charsetPreset === ' .:-=+*#%@';
+      const lumRamp = isLuminanceRamp(chars);
       const { px, py } = particleSys;
       for (let r = 0; r < rows; r++) {
         for (let c = 0; c < cols; c++) {
@@ -2559,9 +2653,7 @@
             mask = dotMasks[clamp(Math.round((lum / 255) * dotMaxIdx), 0, dotMaxIdx)];
           } else {
             const lum = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
-            const ci = isClassicRamp
-              ? clamp(Math.floor((lum / 255) * (charLen - 1)), 0, charLen - 1)
-              : (r * 3 + c + (lum > 185 ? 1 : 0)) % charLen;
+            const ci = pickGlyphIndex(lum, r, c, chars, lumRamp);
             if (chars[ci] === ' ') continue;
             mask = glyphs[ci];
           }
@@ -2576,6 +2668,7 @@
       ctx.fillStyle = '#000000';
       ctx.fillRect(0, 0, state.viewW, state.viewH);
       ctx.drawImage(gridCacheCanvas, dr.x, dr.y, dr.w, dr.h);
+      compositeOpticalBloom(ctx, dr);
       return;
     }
 
@@ -2647,7 +2740,17 @@
                 const nx = dx * invD;
                 const ny = dy * invD;
 
-                if (effect === 'ripple') {
+                if (effect === 'bubble') {
+                  // Tight convex 3D spherical dome/lens matching crisp glass refraction over scanlines
+                  const normD = dist / Math.max(1, radPx);
+                  const dome = Math.sin(normD * Math.PI) * (1 - normD * 0.22);
+                  const mag = 30 * dpr * strength * h.intensity * dome;
+                  tx = nx * mag;
+                  ty = ny * mag;
+                  // Crisp pinpoint highlight at center + soft sheen along upper-inner dome
+                  const centerPin = normD < 0.34 ? Math.pow(1 - normD / 0.34, 1.8) * 0.92 : 0;
+                  tGlow = (centerPin + Math.sin(normD * Math.PI) * 0.20) * h.intensity;
+                } else if (effect === 'ripple') {
                   const wave = 0.65 + 0.35 * Math.sin((dist / Math.max(1, radPx)) * Math.PI * 2.4 - nowSec * 5.2);
                   const mag = 22 * dpr * strength * falloff * wave;
                   tx = nx * mag;
@@ -2679,7 +2782,7 @@
             glowAmt[i] = lerp(glowAmt[i], tGlow, 1 - Math.exp(-clampedDt * 12));
 
             const err = Math.abs(dispX[i]) + Math.abs(dispY[i]) + Math.abs(glowAmt[i]) * 8 +
-                        (Math.abs(vxNew) + Math.abs(vyNew)) * 0.04;
+              (Math.abs(vxNew) + Math.abs(vyNew)) * 0.04;
             if (err > maxDispErr) maxDispErr = err;
           }
         }
@@ -2707,8 +2810,7 @@
           const glyphs = mosaicEngine.glyphs;
           const dotMasks = mosaicEngine.dotMasks;
           const dotMaxIdx = dotMasks.length - 1;
-          const charLen = chars.length;
-          const isClassicRamp = state.charsetPreset === ' .:-=+*#%@';
+          const lumRamp = isLuminanceRamp(chars);
 
           const bc0 = clamp(u0 - 1, 0, cols - 1);
           const bc1 = clamp(u1 + 1, 0, cols - 1);
@@ -2722,7 +2824,7 @@
               const i = rowBase + c;
               const p = i * 4;
               // Chroma-preserving hover radiance lift (exact hue locked!)
-              const gain = 1.0 + glowAmt[i] * 0.44 * strength;
+              const gain = 1.0 + glowAmt[i] * 0.48 * strength;
               if (!mapCellColor(pixels[p], pixels[p + 1], pixels[p + 2], cutoff, lut, gain, tmpRgb)) continue;
               const cr = tmpRgb[0], cg = tmpRgb[1], cb = tmpRgb[2];
 
@@ -2732,9 +2834,7 @@
                 mask = dotMasks[clamp(Math.round((lum / 255) * dotMaxIdx), 0, dotMaxIdx)];
               } else {
                 const lum = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
-                const ci = isClassicRamp
-                  ? clamp(Math.floor((lum / 255) * (charLen - 1)), 0, charLen - 1)
-                  : (r * 3 + c + (lum > 185 ? 1 : 0)) % charLen;
+                const ci = pickGlyphIndex(lum, r, c, chars, lumRamp);
                 if (chars[ci] === ' ') continue;
                 mask = glyphs[ci];
               }
@@ -2753,7 +2853,7 @@
     }
 
     // ------------------------------------------------------------------
-    // 4. Upload ONLY changed dirty patch to gridCacheCanvas, then 1 drawImage()!
+    // 4. Upload ONLY changed dirty patch to gridCacheCanvas, then drawImage + optical bloom!
     // ------------------------------------------------------------------
     if (dirtyBasePixelRect && dirtyBasePixelRect[2] === bufW && dirtyBasePixelRect[3] === bufH) {
       gridCacheCtx.putImageData(mosaicEngine.gridImageData, 0, 0);
@@ -2772,6 +2872,25 @@
     ctx.fillStyle = '#000000';
     ctx.fillRect(0, 0, state.viewW, state.viewH);
     ctx.drawImage(gridCacheCanvas, dr.x, dr.y, dr.w, dr.h);
+    compositeOpticalBloom(ctx, dr);
+
+    // Subtle crisp glass pinpoint flare on Bubble Lens center
+    if (effect === 'bubble' && hoverActive && strength > 0.05) {
+      const fx = dr.x + h.curX;
+      const fy = dr.y + h.curY;
+      const flareR = Math.max(10, state.hoverRadius * 0.24);
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      const fg = ctx.createRadialGradient(fx, fy, 0, fx, fy, flareR);
+      fg.addColorStop(0, `rgba(255, 245, 232, ${0.42 * h.intensity * Math.min(1, strength)})`);
+      fg.addColorStop(0.4, `rgba(255, 224, 200, ${0.14 * h.intensity * Math.min(1, strength)})`);
+      fg.addColorStop(1, 'rgba(255, 224, 200, 0)');
+      ctx.fillStyle = fg;
+      ctx.beginPath();
+      ctx.arc(fx, fy, flareR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
   }
 
   /* =========================================================================
@@ -2808,24 +2927,25 @@
     ctx.fill();
 
     // Subtle localized ripple / lens distortion without altering original hues
-    if (effect === 'ripple' || effect === 'magnet' || effect === 'swirl') {
+    if (effect === 'bubble' || effect === 'ripple' || effect === 'magnet' || effect === 'swirl') {
       ctx.globalCompositeOperation = 'source-over';
-      const scaleX = state.natW / Math.max(1, dr.w);
-      const scaleY = state.natH / Math.max(1, dr.h);
-      const srcX = (sx - dr.x) * scaleX;
-      const srcY = (sy - dr.y) * scaleY;
+      const cn = state.cropNorm;
+      const scaleX = (cn.w * state.natW) / Math.max(1, dr.w);
+      const scaleY = (cn.h * state.natH) / Math.max(1, dr.h);
+      const srcX = cn.x * state.natW + (sx - dr.x) * scaleX;
+      const srcY = cn.y * state.natH + (sy - dr.y) * scaleY;
       const srcR = r * 0.65 * Math.min(scaleX, scaleY);
 
-      if (effect === 'magnet' || effect === 'swirl') {
+      if (effect === 'bubble' || effect === 'magnet' || effect === 'swirl') {
         const half = Math.ceil(r * 0.72);
         ctx.save();
         ctx.beginPath();
         ctx.arc(sx, sy, half, 0, Math.PI * 2);
         ctx.clip();
-        ctx.globalAlpha = 0.22 * str * inten;
+        ctx.globalAlpha = (effect === 'bubble' ? 0.34 : 0.22) * str * inten;
         ctx.translate(sx, sy);
         if (effect === 'swirl') ctx.rotate(Math.sin(nowSec * 1.6) * 0.045 * str);
-        else ctx.scale(1.035 * Math.min(1.05, 1 + 0.015 * str), 1.035 * Math.min(1.05, 1 + 0.015 * str));
+        else ctx.scale(effect === 'bubble' ? 1.07 : Math.min(1.05, 1 + 0.015 * str), effect === 'bubble' ? 1.07 : Math.min(1.05, 1 + 0.015 * str));
         ctx.drawImage(
           stageCanvas,
           srcX - srcR, srcY - srcR, srcR * 2, srcR * 2,
@@ -2855,16 +2975,20 @@
    * Overlay Renderer: Calibrate [C] Handles & Debug [D] Telemetry
    * ========================================================================= */
   function normToScreen(nx, ny) {
+    const cn = state.cropNorm;
     return {
-      x: state.drawRect.x + nx * state.drawRect.w,
-      y: state.drawRect.y + ny * state.drawRect.h
+      x: state.drawRect.x + ((nx - cn.x) / cn.w) * state.drawRect.w,
+      y: state.drawRect.y + ((ny - cn.y) / cn.h) * state.drawRect.h
     };
   }
 
   function screenToNorm(sx, sy) {
+    const cn = state.cropNorm;
+    const u = clamp((sx - state.drawRect.x) / Math.max(1, state.drawRect.w), 0, 1);
+    const v = clamp((sy - state.drawRect.y) / Math.max(1, state.drawRect.h), 0, 1);
     return {
-      x: clamp((sx - state.drawRect.x) / Math.max(1, state.drawRect.w), 0, 1),
-      y: clamp((sy - state.drawRect.y) / Math.max(1, state.drawRect.h), 0, 1)
+      x: clamp(cn.x + u * cn.w, 0, 1),
+      y: clamp(cn.y + v * cn.h, 0, 1)
     };
   }
 
@@ -2876,9 +3000,14 @@
 
     // Protect Mask translucent overlay tint
     if (state.hasProtectMaskPixels && (state.debug || state.calTool === 'paint' || state.calTool === 'erase')) {
+      const cn = state.cropNorm;
       overlayCtx.save();
       overlayCtx.globalAlpha = state.calibrating ? 0.8 : 0.65;
-      overlayCtx.drawImage(maskTintCanvas, dr.x, dr.y, dr.w, dr.h);
+      overlayCtx.drawImage(
+        maskTintCanvas,
+        cn.x * state.natW, cn.y * state.natH, cn.w * state.natW, cn.h * state.natH,
+        dr.x, dr.y, dr.w, dr.h
+      );
       overlayCtx.restore();
     }
 
@@ -2894,8 +3023,14 @@
   }
 
   function drawDebugOverlay(ctx, dr) {
-    const scaleX = dr.w / state.natW;
-    const scaleY = dr.h / state.natH;
+    const cn = state.cropNorm;
+    const scaleX = dr.w / (state.natW * cn.w);
+    const scaleY = dr.h / (state.natH * cn.h);
+    const offX = cn.x * state.natW;
+    const offY = cn.y * state.natH;
+    const boxW = 278;
+    const telemetryLeft = state.viewW - boxW - 14;
+    const telemetryBottom = (hintBar && !hintBar.hidden ? 62 : 14) + 7 * 16 + 14;
 
     for (const side of ['left', 'right']) {
       const eye = state.eyeCache[side];
@@ -2908,8 +3043,8 @@
       ctx.lineWidth = 1.6;
       ctx.beginPath();
       for (let i = 0; i < eye.contourPoly.length; i++) {
-        const px = dr.x + eye.contourPoly[i].x * scaleX;
-        const py = dr.y + eye.contourPoly[i].y * scaleY;
+        const px = dr.x + (eye.contourPoly[i].x - offX) * scaleX;
+        const py = dr.y + (eye.contourPoly[i].y - offY) * scaleY;
         if (i === 0) ctx.moveTo(px, py);
         else ctx.lineTo(px, py);
       }
@@ -2917,16 +3052,18 @@
       ctx.stroke();
 
       // Perpendicular blink axis arrow
-      const cx = dr.x + eye.centerNorm.x * dr.w;
-      const cy = dr.y + eye.centerNorm.y * dr.h;
+      const cp = normToScreen(eye.centerNorm.x, eye.centerNorm.y);
+      const cx = cp.x;
+      const cy = cp.y;
       const arrowLen = Math.max(24, eye.upperMaxMag * scaleY * 1.45);
       const ax = cx + eye.vx * arrowLen;
       const ay = cy + eye.vy * arrowLen;
       drawArrow(ctx, cx, cy - eye.vy * arrowLen * 0.45, ax, ay, '#ffe066', 2);
 
       // Iris clamp circle (max shift range) + current shifted iris center
-      const icx = dr.x + (eye.irisPx.x / state.natW) * dr.w;
-      const icy = dr.y + (eye.irisPx.y / state.natH) * dr.h;
+      const icp = normToScreen(eye.irisPx.x / state.natW, eye.irisPx.y / state.natH);
+      const icx = icp.x;
+      const icy = icp.y;
       ctx.strokeStyle = 'rgba(255, 212, 92, 0.72)';
       ctx.setLineDash([4, 3]);
       ctx.lineWidth = 1.2;
@@ -2953,12 +3090,14 @@
         drawArrow(ctx, icx, icy, icx + gx * 2.4, icy + gy * 2.4, '#ff6ec7', 1.8);
       }
 
-      // Safe skin-sample box outline + swatch chip with exact RGB
+      // Safe skin-sample box outline + swatch chip with exact RGB (avoiding top-right telemetry box!)
       const sb = state.calibration.eyes[side].skinBox;
-      const bx = dr.x + sb.x * dr.w;
-      const by = dr.y + sb.y * dr.h;
-      const bw = sb.w * dr.w;
-      const bh = sb.h * dr.h;
+      const sp0 = normToScreen(sb.x, sb.y);
+      const sp1 = normToScreen(sb.x + sb.w, sb.y + sb.h);
+      const bx = sp0.x;
+      const by = sp0.y;
+      const bw = sp1.x - sp0.x;
+      const bh = sp1.y - sp0.y;
       ctx.strokeStyle = '#ff79b0';
       ctx.lineWidth = 1.4;
       ctx.strokeRect(bx, by, bw, bh);
@@ -2966,8 +3105,11 @@
       const [r, g, b] = eye.skin.rgb;
       const [sr, sg, sb2] = eye.scleraRgb;
       const chipW = 148;
-      const chipX = Math.min(bx, state.viewW - chipW - 16);
-      const chipY = by - 26;
+      let chipX = Math.min(bx, state.viewW - chipW - 16);
+      let chipY = by - 26;
+      if (chipX + chipW > telemetryLeft - 8 && chipY < telemetryBottom + 8) {
+        chipX = Math.max(12, telemetryLeft - chipW - 10);
+      }
       ctx.fillStyle = 'rgba(12, 8, 12, 0.85)';
       ctx.fillRect(chipX, chipY, chipW, 22);
       ctx.fillStyle = `rgb(${r},${g},${b})`;
@@ -2994,11 +3136,10 @@
     ];
     if (state.style !== 'color') {
       lines.push(`Grid:  ${particleSys.cols}×${particleSys.rows}  Drawn: ${state.lastCellsDrawn}`);
-      lines.push(`Fill:  ${Math.round(mosaicEngine.avgCoverage * 100)}% cov  DPR: ${state.asciiDpr.toFixed(2)}`);
+      lines.push(`Fill:  ${Math.round(mosaicEngine.avgCoverage * 100)}% cov  Bloom: ${Math.round(state.bloomAmount * 100)}%`);
     }
     const padX = 12;
     const lineH = 16;
-    const boxW = 278;
     const boxH = lines.length * lineH + 14;
     const bx = state.viewW - boxW - 14;
     const by = hintBar && !hintBar.hidden ? 62 : 14;
@@ -3289,10 +3430,37 @@
     mosaicEngine.fullDirty = true;
   }
 
+  function updateCropNorm() {
+    if (state.framingMode !== 'closeup' || state.calibrating) {
+      state.cropNorm = { x: 0, y: 0, w: 1, h: 1 };
+      return;
+    }
+    if (state.isDefaultArtwork) {
+      // Exact 16:9 tight close-up (fills viewport edge-to-edge with zero letterbox bars!)
+      state.cropNorm = { x: 0.14, y: 0.09, w: 0.72, h: 0.72 };
+      return;
+    }
+    // Custom image: smart zoom centered on calibrated midpoint between eyes
+    const L = state.calibration.eyes.left;
+    const R = state.calibration.eyes.right;
+    const cx = L && R ? (L.iris.x + R.iris.x) * 0.5 : 0.5;
+    const cy = L && R ? (L.iris.y + R.iris.y) * 0.5 + 0.04 : 0.45;
+    const w = 0.70;
+    const h = 0.70;
+    state.cropNorm = {
+      x: clamp(cx - w * 0.5, 0, 1 - w),
+      y: clamp(cy - h * 0.5, 0, 1 - h),
+      w,
+      h
+    };
+  }
+
   function updateDrawRect() {
+    updateCropNorm();
     const vw = state.viewW;
     const vh = state.viewH;
-    const aspect = state.natW / Math.max(1, state.natH);
+    const cn = state.cropNorm;
+    const aspect = (state.natW * cn.w) / Math.max(1, state.natH * cn.h);
     let w = vw;
     let h = vw / aspect;
     if (h > vh) {
@@ -3305,6 +3473,7 @@
       w: Math.round(w),
       h: Math.round(h)
     };
+    mosaicEngine.fullDirty = true;
   }
 
   window.addEventListener('resize', resizeDisplay);
@@ -3360,9 +3529,14 @@
 
       const dr = state.drawRect;
       if (state.style === 'color') {
+        const cn = state.cropNorm;
         displayCtx.fillStyle = state.darkBoost ? '#000000' : '#060406';
         displayCtx.fillRect(0, 0, state.viewW, state.viewH);
-        displayCtx.drawImage(stageCanvas, dr.x, dr.y, dr.w, dr.h);
+        displayCtx.drawImage(
+          stageCanvas,
+          cn.x * state.natW, cn.y * state.natH, cn.w * state.natW, cn.h * state.natH,
+          dr.x, dr.y, dr.w, dr.h
+        );
         if (!state.calibrating) {
           drawFullColorHover(displayCtx, dr, dt, nowSec);
           drawPetals(displayCtx, dr, dt, nowSec);
@@ -3454,12 +3628,12 @@
         tx.onerror = () => reject(tx.error);
       });
       db.close();
-    } catch (_) {}
+    } catch (_) { }
   }
 
   function revokeCurrentObjectUrl() {
     if (state.currentObjectUrl) {
-      try { URL.revokeObjectURL(state.currentObjectUrl); } catch (_) {}
+      try { URL.revokeObjectURL(state.currentObjectUrl); } catch (_) { }
       state.currentObjectUrl = null;
     }
   }
@@ -3643,7 +3817,12 @@
       outCanvas.width = Math.round(exportW);
       outCanvas.height = exportH;
       const octx = outCanvas.getContext('2d');
-      octx.drawImage(stageCanvas, 0, 0, outCanvas.width, outCanvas.height);
+      const cn = state.cropNorm;
+      octx.drawImage(
+        stageCanvas,
+        cn.x * state.natW, cn.y * state.natH, cn.w * state.natW, cn.h * state.natH,
+        0, 0, outCanvas.width, outCanvas.height
+      );
       const fakeRect = { x: 0, y: 0, w: outCanvas.width, h: outCanvas.height };
       drawPetals(octx, fakeRect, 0, performance.now() * 0.001);
       drawSparkles(octx, fakeRect, performance.now() * 0.001);
@@ -3740,19 +3919,23 @@
         asciiGap: state.asciiGap,
         glyphSize: state.glyphSize,
         fillBoldness: state.fillBoldness,
+        bloomAmount: state.bloomAmount,
         brightness: state.brightness,
         contrast: state.contrast,
         gamma: state.gamma,
         blackCutoff: state.blackCutoff,
+        framingMode: state.framingMode,
+        scanlineMode: state.scanlineMode,
         charsetPreset: state.charsetPreset,
         customCharset: state.customCharset,
         hoverEffect: state.hoverEffect,
         hoverRadius: state.hoverRadius,
         hoverStrength: state.hoverStrength,
+        autoHideUi: state.autoHideUi,
         hintDismissed: hintBar.hidden
       };
       localStorage.setItem(PREFS_KEY, JSON.stringify(payload));
-    } catch (_) {}
+    } catch (_) { }
   }
 
   function syncBlinkUi() {
@@ -3804,7 +3987,7 @@
     try {
       const raw = localStorage.getItem(PREFS_KEY);
       if (raw) saved = JSON.parse(raw);
-    } catch (_) {}
+    } catch (_) { }
 
     const isFirstVisit = !saved;
 
@@ -3817,9 +4000,10 @@
         ['petalsAmount', 'petalsAmount', 0, 45, v => `${Math.round(v)}`, 1],
         ['sparkleAmount', 'sparkleAmount', 0, 1.5, v => `${Math.round(v * 100)}%`, 100],
         ['asciiGap', 'asciiGap', 0.7, 1.8, v => v.toFixed(2), 1],
-        ['glyphSize', 'glyphSize', 5, 18, v => `${Math.round(v)} px`, 1],
+        ['glyphSize', 'glyphSize', 4, 18, v => `${Math.round(v)} px`, 1],
         ['fillBoldness', 'fillBoldness', 0.6, 1.5, v => v.toFixed(2), 1],
-        ['brightness', 'brightness', 0.5, 2.0, v => v.toFixed(2), 1],
+        ['bloomAmount', 'bloomAmount', 0, 1.0, v => `${Math.round(v * 100)}%`, 100],
+        ['brightness', 'brightness', 0.5, 2.2, v => v.toFixed(2), 1],
         ['contrast', 'contrast', 0.5, 2.2, v => v.toFixed(2), 1],
         ['gamma', 'gamma', 0.5, 2.2, v => v.toFixed(2), 1],
         ['blackCutoff', 'blackCutoff', 0, 120, v => `${Math.round(v)}`, 1],
@@ -3848,9 +4032,21 @@
       if (typeof saved.gazeEnabled === 'boolean') {
         state.gazeEnabled = saved.gazeEnabled;
       }
-      if (typeof saved.hoverEffect === 'string' && ['off', 'ripple', 'magnet', 'glow', 'swirl'].includes(saved.hoverEffect)) {
+      if (typeof saved.hoverEffect === 'string' && ['off', 'bubble', 'ripple', 'magnet', 'glow', 'swirl'].includes(saved.hoverEffect)) {
         state.hoverEffect = saved.hoverEffect;
         if (hoverEffectSelect) hoverEffectSelect.value = saved.hoverEffect;
+      }
+      if (typeof saved.framingMode === 'string' && ['full', 'closeup'].includes(saved.framingMode)) {
+        state.framingMode = saved.framingMode;
+        if (framingModeSelect) framingModeSelect.value = saved.framingMode;
+      }
+      if (typeof saved.scanlineMode === 'boolean') {
+        state.scanlineMode = saved.scanlineMode;
+        if (scanlineModeInput) scanlineModeInput.checked = saved.scanlineMode;
+      }
+      if (typeof saved.autoHideUi === 'boolean') {
+        state.autoHideUi = saved.autoHideUi;
+        if (autoHideUiInput) autoHideUiInput.checked = saved.autoHideUi;
       }
       if (typeof saved.animateOnRefreshV2 === 'boolean') {
         state.animateOnRefresh = saved.animateOnRefreshV2;
@@ -3913,7 +4109,7 @@
       savePrefs();
       try {
         window.history.replaceState(null, '', `#${styleName}`);
-      } catch (_) {}
+      } catch (_) { }
     }
     if (styleName !== 'color' && autoScatter) {
       particleSys.key = '';
@@ -3936,12 +4132,16 @@
       state.blink.leftAmount = 0;
       state.blink.rightAmount = 0;
       state.stageDirty = true;
+      updateDrawRect();
       if (state.style !== 'color') setStyle('color', false, false);
     } else if (state.styleBeforeCalibrate) {
       const prev = state.styleBeforeCalibrate;
       state.styleBeforeCalibrate = null;
       state.stageDirty = true;
+      updateDrawRect();
       if (prev !== state.style) setStyle(prev, false, false);
+    } else {
+      updateDrawRect();
     }
   }
 
@@ -3961,6 +4161,61 @@
     state.uiHidden = on;
     document.body.classList.toggle('ui-hidden', on);
     uiHiddenBadge.hidden = !on;
+    if (on) {
+      clearTimeout(uiAutoHideTimer);
+      setUiAutoHidden(false);
+    } else {
+      wakeUiTemporarily();
+    }
+  }
+
+  let uiAutoHideTimer = null;
+  let hintAutoHideTimer = null;
+
+  function canAutoHideUiNow() {
+    if (!state.autoHideUi || state.uiHidden) return false;
+    if (state.calibrating) return false;
+    if (!tunePanel.hidden) return false;
+    if (state.pointerOverUi) return false;
+    if (state.recorder && state.recorder.state === 'recording') return false;
+    const tag = document.activeElement && document.activeElement.tagName;
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return false;
+    return true;
+  }
+
+  function setUiAutoHidden(hidden) {
+    state.uiAutoHidden = hidden;
+    document.body.classList.toggle('ui-auto-hidden', hidden);
+  }
+
+  function wakeUiTemporarily(delayMs = 2600) {
+    setUiAutoHidden(false);
+    clearTimeout(uiAutoHideTimer);
+    if (canAutoHideUiNow()) {
+      uiAutoHideTimer = setTimeout(() => {
+        if (canAutoHideUiNow()) setUiAutoHidden(true);
+      }, delayMs);
+    }
+  }
+
+  function scheduleHintAutoHide(delayMs = 4500) {
+    clearTimeout(hintAutoHideTimer);
+    if (hintBar.hidden) return;
+    hintAutoHideTimer = setTimeout(() => {
+      if (!state.pointerOverUi) hintBar.hidden = true;
+    }, delayMs);
+  }
+
+  function setAutoHideUi(on, persist = true) {
+    state.autoHideUi = Boolean(on);
+    if (autoHideUiInput) autoHideUiInput.checked = state.autoHideUi;
+    clearTimeout(uiAutoHideTimer);
+    if (state.autoHideUi) {
+      wakeUiTemporarily(1800);
+    } else {
+      setUiAutoHidden(false);
+    }
+    if (persist) savePrefs();
   }
 
   function replayAction() {
@@ -3995,10 +4250,13 @@
     const open = tunePanel.hidden;
     tunePanel.hidden = !open;
     document.getElementById('tuneBtn').classList.toggle('active', open);
+    if (open) { clearTimeout(uiAutoHideTimer); setUiAutoHidden(false); }
+    else wakeUiTemporarily();
   });
   document.getElementById('closeTuneBtn').addEventListener('click', () => {
     tunePanel.hidden = true;
     document.getElementById('tuneBtn').classList.remove('active');
+    wakeUiTemporarily();
   });
   document.getElementById('exportPngBtn').addEventListener('click', exportCleanPng);
   recordBtn.addEventListener('click', toggleWebmRecording);
@@ -4125,12 +4383,83 @@
   bindSlider('asciiGap', 'asciiGap', v => v.toFixed(2));
   bindSlider('glyphSize', 'glyphSize', v => `${Math.round(v)} px`);
   bindSlider('fillBoldness', 'fillBoldness', v => v.toFixed(2));
+  bindSlider('bloomAmount', 'bloomAmount', v => `${Math.round(v * 100)}%`, v => Number(v) / 100);
   bindSlider('brightness', 'brightness', v => v.toFixed(2));
   bindSlider('contrast', 'contrast', v => v.toFixed(2));
   bindSlider('gamma', 'gamma', v => v.toFixed(2));
   bindSlider('blackCutoff', 'blackCutoff', v => `${Math.round(v)}`);
   bindSlider('hoverRadius', 'hoverRadius', v => `${Math.round(v)} px`);
   bindSlider('hoverStrength', 'hoverStrength', v => `${Math.round(v * 100)}%`, v => Number(v) / 100);
+
+  function applyClearPortraitLook(notify = true) {
+    const sets = [
+      ['asciiGap', 1.0, '1.00'],
+      ['glyphSize', 6, '6 px'],
+      ['fillBoldness', 1.16, '1.16'],
+      ['bloomAmount', 0.46, '46%', 100],
+      ['brightness', 1.44, '1.44'],
+      ['contrast', 1.26, '1.26'],
+      ['gamma', 1.18, '1.18'],
+      ['blackCutoff', 24, '24']
+    ];
+    for (const [key, val, label, mult = 1] of sets) {
+      state[key] = val;
+      const el = document.getElementById(key);
+      const out = document.getElementById(`${key}Val`);
+      if (el) el.value = String(val * mult);
+      if (out) out.textContent = label;
+    }
+    state.charsetPreset = ' -+17?0';
+    state.customCharset = ' -+17?0';
+    charsetPreset.value = ' -+17?0';
+    customCharset.value = ' -+17?0';
+    customCharset.hidden = true;
+    state.scanlineMode = true;
+    if (scanlineModeInput) scanlineModeInput.checked = true;
+    state.hoverEffect = 'bubble';
+    if (hoverEffectSelect) hoverEffectSelect.value = 'bubble';
+    mosaicEngine.fullDirty = true;
+    mosaicEngine.toneLutKey = '';
+    savePrefs();
+    if (notify) showToast('Applied Clear Portrait look ( -+17?0 + Scanlines + Bloom)');
+  }
+
+  if (applyClearPresetBtn) {
+    applyClearPresetBtn.addEventListener('click', () => applyClearPortraitLook(true));
+  }
+  if (framingModeSelect) {
+    framingModeSelect.addEventListener('change', () => {
+      state.framingMode = framingModeSelect.value;
+      updateDrawRect();
+      savePrefs();
+    });
+  }
+  if (scanlineModeInput) {
+    scanlineModeInput.addEventListener('change', () => {
+      state.scanlineMode = scanlineModeInput.checked;
+      mosaicEngine.fullDirty = true;
+      savePrefs();
+    });
+  }
+  if (autoHideUiInput) {
+    autoHideUiInput.addEventListener('change', (ev) => {
+      setAutoHideUi(ev.target.checked, true);
+    });
+  }
+
+  // Keep toolbar & hint visible while hovered/interacted with
+  for (const uiEl of [toolbarEl, hintBar, calibratePanel, tunePanel]) {
+    if (!uiEl) continue;
+    uiEl.addEventListener('pointerenter', () => {
+      state.pointerOverUi = true;
+      clearTimeout(uiAutoHideTimer);
+      setUiAutoHidden(false);
+    });
+    uiEl.addEventListener('pointerleave', () => {
+      state.pointerOverUi = false;
+      wakeUiTemporarily(2000);
+    });
+  }
 
   if (blinkEnabledInput) {
     blinkEnabledInput.addEventListener('change', (ev) => {
@@ -4167,17 +4496,25 @@
     savePrefs();
   });
 
-  // Smooth mouse/trackpad/touch pointer tracking for iris gaze & hover effects
+  // Smooth mouse/trackpad/touch pointer tracking for iris gaze, hover effects & bottom-edge UI reveal
   const onPointerMove = (ev) => {
     state.pointer.screenX = ev.clientX;
     state.pointer.screenY = ev.clientY;
     state.pointer.inside = true;
     state.pointer.lastMoveTime = performance.now() * 0.001;
+    // Reveal toolbar cleanly only when cursor approaches the bottom dock area (keeps artwork center unobstructed!)
+    if (state.autoHideUi && !state.uiHidden && ev.clientY >= state.viewH - 110) {
+      wakeUiTemporarily(2400);
+    }
   };
   window.addEventListener('pointermove', onPointerMove, { passive: true });
   displayCanvas.addEventListener('pointerdown', (ev) => {
     state.pointer.isDown = true;
     onPointerMove(ev);
+    // Single tap near bottom edge on touch screens reveals controls cleanly
+    if (ev.pointerType === 'touch' && ev.clientY >= state.viewH - 130) {
+      wakeUiTemporarily(3200);
+    }
   }, { passive: true });
   window.addEventListener('pointerup', (ev) => {
     state.pointer.isDown = false;
@@ -4217,7 +4554,9 @@
         tunePanel.hidden = true;
         document.getElementById('tuneBtn').classList.remove('active');
       }
+      wakeUiTemporarily();
     }
+    if (key !== 'h' && !state.uiHidden) wakeUiTemporarily(2600);
   });
 
   // Expose lightweight runtime interface for clean diagnostics/inspection
@@ -4238,10 +4577,13 @@
       hoverRadius: state.hoverRadius,
       hoverStrength: state.hoverStrength,
       fillBoldness: state.fillBoldness,
+      bloomAmount: state.bloomAmount,
       brightness: state.brightness,
       contrast: state.contrast,
       gamma: state.gamma,
       blackCutoff: state.blackCutoff,
+      framingMode: state.framingMode,
+      scanlineMode: state.scanlineMode,
       charsetPreset: state.charsetPreset,
       debug: state.debug,
       calibrating: state.calibrating,
@@ -4280,12 +4622,21 @@
     setBlinkEnabled,
     setGazeEnabled,
     setHoverEffect: (eff) => {
-      if (['off', 'ripple', 'magnet', 'glow', 'swirl'].includes(eff)) {
+      if (['off', 'bubble', 'ripple', 'magnet', 'glow', 'swirl'].includes(eff)) {
         state.hoverEffect = eff;
         if (hoverEffectSelect) hoverEffectSelect.value = eff;
         savePrefs();
       }
     },
+    setFramingMode: (mode) => {
+      if (['full', 'closeup'].includes(mode)) {
+        state.framingMode = mode;
+        if (framingModeSelect) framingModeSelect.value = mode;
+        updateDrawRect();
+        savePrefs();
+      }
+    },
+    applyClearPortraitLook,
     autoDetectEyes: (manual = true) => runAutoDetectEyes({ manual }),
     setGazeOffset: (gx, gy) => {
       state.gaze.curX = gx;
@@ -4325,4 +4676,7 @@
   loadAndApplyPrefs();
   bootInitialImage();
   ensureLoopRunning();
+  // Automatically fade out the startup hint & bottom dock so pure artwork fills the screen
+  scheduleHintAutoHide(4500);
+  if (state.autoHideUi) wakeUiTemporarily(2200);
 })();

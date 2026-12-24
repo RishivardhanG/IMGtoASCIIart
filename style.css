@@ -18,11 +18,14 @@
   --font-mono: "Cascadia Mono", "Consolas", "SF Mono", "Courier New", monospace;
 }
 
-*, *::before, *::after {
+*,
+*::before,
+*::after {
   box-sizing: border-box;
 }
 
-html, body {
+html,
+body {
   margin: 0;
   padding: 0;
   width: 100%;
@@ -260,8 +263,17 @@ kbd {
 }
 
 @keyframes pulseRec {
-  0%, 100% { transform: scale(1); opacity: 1; }
-  50% { transform: scale(1.28); opacity: 0.55; }
+
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+
+  50% {
+    transform: scale(1.28);
+    opacity: 0.55;
+  }
 }
 
 /* Floating side panels */
@@ -519,11 +531,27 @@ select:focus,
   flex-shrink: 0;
 }
 
-.dot-left { background: #5ce6d0; }
-.dot-right { background: #ff9f6e; }
-.dot-iris { background: #ffd45c; }
-.dot-skin { background: #ff79b0; border-radius: 2px; }
-.dot-mask { background: rgba(98, 220, 255, 0.65); border-radius: 2px; }
+.dot-left {
+  background: #5ce6d0;
+}
+
+.dot-right {
+  background: #ff9f6e;
+}
+
+.dot-iris {
+  background: #ffd45c;
+}
+
+.dot-skin {
+  background: #ff79b0;
+  border-radius: 2px;
+}
+
+.dot-mask {
+  background: rgba(98, 220, 255, 0.65);
+  border-radius: 2px;
+}
 
 .help-tip {
   margin: 0;
@@ -633,13 +661,20 @@ select:focus,
   display: none;
 }
 
-/* UI hidden mode */
+/* UI hidden & auto-hidden modes (clean zero-chrome full canvas) */
 body.ui-hidden .toolbar,
 body.ui-hidden .hint-bar,
-body.ui-hidden .floating-panel {
+body.ui-hidden .floating-panel,
+body.ui-auto-hidden .toolbar,
+body.ui-auto-hidden .hint-bar {
   opacity: 0;
   pointer-events: none;
-  transform: translateX(-50%) translateY(16px);
+  transform: translateX(-50%) translateY(18px);
+}
+
+body.ui-hidden .hint-bar,
+body.ui-auto-hidden .hint-bar {
+  transform: translateX(-50%) translateY(-14px);
 }
 
 body.ui-hidden .floating-panel {
@@ -671,6 +706,7 @@ body.ui-hidden .floating-panel {
     border-radius: 16px;
     padding: 6px;
   }
+
   .floating-panel {
     top: 56px;
     left: 12px;
