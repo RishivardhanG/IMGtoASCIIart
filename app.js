@@ -15,6 +15,45 @@
   const IDB_STORE = 'images';
   const IDB_CUSTOM_KEY = 'active_custom_image';
 
+  // Exact MediaPipe 478-landmark indices (lazy-loaded on demand from CDN)
+  const MEDIAPIPE_BUNDLE_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs';
+  const MEDIAPIPE_WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm';
+  const MEDIAPIPE_MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+  const MP_EYES = {
+    left: {
+      // Viewer's left eye (subject's right eye)
+      outer: 33,
+      inner: 133,
+      upper: 159,
+      lower: 145,
+      contour: [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246],
+      upperCurve: [161, 159, 157],
+      lowerCurve: [153, 145, 144],
+      irisCenter: 468,
+      irisRing: [469, 470, 471, 472],
+      // Subject's right eyebrow lower boundary (above viewer's left eye)
+      browLower: [53, 52, 65],
+      browAll: [46, 53, 52, 65, 55]
+    },
+    right: {
+      // Viewer's right eye (subject's left eye)
+      inner: 362,
+      outer: 263,
+      upper: 386,
+      lower: 374,
+      contour: [362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398],
+      upperCurve: [388, 386, 384],
+      lowerCurve: [380, 374, 373],
+      irisCenter: 473,
+      irisRing: [474, 475, 476, 477],
+      // Subject's left eyebrow lower boundary (above viewer's right eye)
+      browLower: [295, 282, 283],
+      browAll: [285, 295, 282, 283, 276]
+    }
+  };
+
+  const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x0a0b0c0d]).buffer)[0] === 0x0d;
+
   function clone(obj) {
     return JSON.parse(JSON.stringify(obj));
   }
@@ -153,6 +192,16 @@
 
   const recordBtn = document.getElementById('recordBtn');
   const recordLabel = document.getElementById('recordLabel');
+  const blinkToggleBtn = document.getElementById('blinkToggleBtn');
+  const blinkToggleLabel = document.getElementById('blinkToggleLabel');
+  const gazeToggleBtn = document.getElementById('gazeToggleBtn');
+  const gazeToggleLabel = document.getElementById('gazeToggleLabel');
+  const blinkEnabledInput = document.getElementById('blinkEnabled');
+  const blinkEnabledLabel = document.getElementById('blinkEnabledLabel');
+  const gazeEnabledInput = document.getElementById('gazeEnabled');
+  const gazeEnabledLabel = document.getElementById('gazeEnabledLabel');
+  const autoDetectBtn = document.getElementById('autoDetectBtn');
+  const hoverEffectSelect = document.getElementById('hoverEffect');
 
   /* =========================================================================
    * Offscreen Native-Resolution Canvases (Stage 1)
@@ -177,6 +226,10 @@
   // Downsample buffer for ASCII / Dots renderer (Stage 2)
   const sampleCanvas = document.createElement('canvas');
   const sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
+
+  // Offscreen cached framebuffer for fast Uint32Array glyph/dot blitting & dirty-region reuse
+  const gridCacheCanvas = document.createElement('canvas');
+  const gridCacheCtx = gridCacheCanvas.getContext('2d', { alpha: false });
 
   /* =========================================================================
    * Application State
@@ -203,6 +256,7 @@
     uiHidden: false,
 
     // Tuning sliders
+    blinkEnabled: true,
     blinkSpeed: 1.0,
     blinkInterval: 4.2,
     gazeEnabled: true,
@@ -212,18 +266,32 @@
     sparkleAmount: 0.75,
     asciiGap: 1.0,
     glyphSize: 8,
-    brightness: 1.08,
-    contrast: 1.22,
-    gamma: 0.95,
-    blackCutoff: 18,
-    charsetPreset: '017?',
-    customCharset: '017?',
+    fillBoldness: 1.24,
+    brightness: 1.32,
+    contrast: 1.06,
+    gamma: 1.15,
+    blackCutoff: 16,
+    charsetPreset: '017?89',
+    customCharset: '017?89',
+
+    // Interactive cursor hover effect
+    hoverEffect: 'ripple', // 'off' | 'ripple' | 'magnet' | 'glow' | 'swirl'
+    hoverRadius: 120,
+    hoverStrength: 0.75,
 
     // Calibration data (normalized coordinates)
     calibration: makeDefaultRadhaKrishnaCalibration(),
     eyeCache: { left: null, right: null },
     maskDirty: true,
     hasProtectMaskPixels: false,
+    imageLoadToken: 0,
+    detectingEyes: false,
+    stageVersion: 1,
+    stageDirty: true,
+    lastStageGazeX: 999,
+    lastStageGazeY: 999,
+    lastStageBlinkL: -1,
+    lastStageBlinkR: -1,
 
     // Blink state machine
     blink: {
@@ -239,13 +307,14 @@
       forcedAmount: null // optional override for instant inspection
     },
 
-    // Gaze tracking
+    // Gaze & cursor hover tracking
     pointer: {
       x: 0.5,
       y: 0.5,
       screenX: 0,
       screenY: 0,
       inside: false,
+      isDown: false,
       lastMoveTime: -999
     },
     gaze: {
@@ -254,17 +323,29 @@
       curX: 0,
       curY: 0
     },
+    hover: {
+      curX: 0,
+      curY: 0,
+      intensity: 0,
+      velX: 0,
+      velY: 0
+    },
 
     // Viewport layout
     viewW: 1280,
     viewH: 720,
     dpr: 1,
+    asciiDpr: 1,
     drawRect: { x: 0, y: 0, w: 1280, h: 720 },
 
     // Performance stats
     fps: 60,
     fpsAccum: 0,
     fpsFrames: 0,
+    frameTimeMs: 0.4,
+    frameTimeAvg: 0.4,
+    lastCacheStatus: 'IDLE',
+    lastCellsDrawn: 0,
 
     // Drag/paint interaction inside Calibrate mode
     drag: null,
@@ -499,6 +580,7 @@
       maskTintCtx.globalCompositeOperation = 'source-over';
     }
     state.maskDirty = false;
+    state.stageDirty = true;
   }
 
   function applyMaskBrushStroke(nx0, ny0, nx1, ny1, erase) {
@@ -988,7 +1070,189 @@
     if (!state.imageLoaded || !state.origImageData) return;
     state.eyeCache.left = buildEyeCache('left');
     state.eyeCache.right = buildEyeCache('right');
+    state.stageDirty = true;
+    mosaicEngine.fullDirty = true;
     updateCalSwatches();
+  }
+
+  /* =========================================================================
+   * Auto Eye Detection via Lazy-Loaded MediaPipe Face Landmarker
+   * Safe fallback: never crashes and never overwrites working calibration.
+   * ========================================================================= */
+  let mpFaceLandmarker = null;
+  let mpLoadingPromise = null;
+
+  function withTimeout(promise, ms, label) {
+    return new Promise((resolve, reject) => {
+      const tid = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
+      promise.then(
+        val => { clearTimeout(tid); resolve(val); },
+        err => { clearTimeout(tid); reject(err); }
+      );
+    });
+  }
+
+  async function ensureFaceLandmarker() {
+    if (mpFaceLandmarker) return mpFaceLandmarker;
+    if (mpLoadingPromise) return mpLoadingPromise;
+
+    mpLoadingPromise = (async () => {
+      const mod = await withTimeout(import(MEDIAPIPE_BUNDLE_URL), 12000, 'MediaPipe import');
+      const FilesetResolver = mod.FilesetResolver;
+      const FaceLandmarker = mod.FaceLandmarker;
+      if (!FilesetResolver || !FaceLandmarker) {
+        throw new Error('MediaPipe exports missing');
+      }
+      const vision = await withTimeout(FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL), 15000, 'WASM init');
+      let landmarker;
+      try {
+        landmarker = await withTimeout(FaceLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: MEDIAPIPE_MODEL_URL, delegate: 'GPU' },
+          runningMode: 'IMAGE',
+          numFaces: 1
+        }), 20000, 'FaceLandmarker GPU init');
+      } catch (_) {
+        landmarker = await withTimeout(FaceLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: MEDIAPIPE_MODEL_URL, delegate: 'CPU' },
+          runningMode: 'IMAGE',
+          numFaces: 1
+        }), 25000, 'FaceLandmarker CPU init');
+      }
+      mpFaceLandmarker = landmarker;
+      return landmarker;
+    })();
+
+    try {
+      return await mpLoadingPromise;
+    } catch (err) {
+      // Allow future manual retries if network comes back online
+      mpLoadingPromise = null;
+      throw err;
+    }
+  }
+
+  function extractEyeFromLandmarks(landmarks, spec, natW, natH) {
+    const pt = (idx) => {
+      const lm = landmarks[idx];
+      return { x: clamp(lm.x, 0.005, 0.995), y: clamp(lm.y, 0.005, 0.995) };
+    };
+    const outer = pt(spec.outer);
+    const inner = pt(spec.inner);
+    const upper = spec.upperCurve.map(pt);
+    const lower = spec.lowerCurve.map(pt);
+    const contour = spec.contour.map(pt);
+
+    // Iris center & radius (normalized to image width)
+    const ic = landmarks[spec.irisCenter] ? pt(spec.irisCenter) : {
+      x: (outer.x + inner.x) * 0.5,
+      y: (pt(spec.upper).y + pt(spec.lower).y) * 0.5
+    };
+    let radiusSum = 0;
+    let radiusCnt = 0;
+    const aspectY = natH / Math.max(1, natW);
+    for (const ri of spec.irisRing) {
+      if (!landmarks[ri]) continue;
+      const rp = pt(ri);
+      radiusSum += Math.hypot(rp.x - ic.x, (rp.y - ic.y) * aspectY);
+      radiusCnt++;
+    }
+    const fallbackR = Math.abs(inner.x - outer.x) * 0.21;
+    const irisR = clamp(radiusCnt > 0 ? radiusSum / radiusCnt : fallbackR, 0.008, 0.14);
+
+    // Safe skin-sample box placed just above the upper lid, clamped safely below eyebrow landmarks
+    const eyeWidth = Math.max(0.02, Math.abs(inner.x - outer.x));
+    const upperCenter = pt(spec.upper);
+    const upperLidY = Math.min(upperCenter.y, ...upper.map(p => p.y));
+    const browYs = spec.browLower.map(i => landmarks[i] ? landmarks[i].y : upperLidY - eyeWidth * 0.55);
+    const browLowerY = Math.max(...browYs);
+    const avail = upperLidY - browLowerY;
+
+    const sbW = clamp(eyeWidth * 0.44, 0.025, 0.16);
+    const sbX = clamp(upperCenter.x - sbW * 0.5, 0.005, 0.995 - sbW);
+    let sbH;
+    let sbY;
+    if (avail > 0.014) {
+      sbH = clamp(avail * 0.44, 0.012, 0.036);
+      const minY = browLowerY + Math.max(0.003, avail * 0.20);
+      const maxY = upperLidY - Math.max(0.003, avail * 0.16) - sbH;
+      sbY = clamp(browLowerY + (avail - sbH) * 0.56, minY, Math.max(minY, maxY));
+    } else {
+      sbH = 0.014;
+      sbY = clamp(upperLidY - 0.024, Math.max(0.005, browLowerY + 0.002), Math.max(0.005, upperLidY - 0.018));
+    }
+
+    return {
+      outer,
+      upper,
+      inner,
+      lower,
+      contour,
+      iris: { x: ic.x, y: ic.y, r: irisR },
+      skinBox: { x: sbX, y: sbY, w: sbW, h: sbH }
+    };
+  }
+
+  async function runAutoDetectEyes({ manual = false } = {}) {
+    if (!state.imageLoaded || !origCanvas.width || !origCanvas.height) {
+      return { ok: false, reason: 'no_image', faces: 0 };
+    }
+    if (state.detectingEyes) {
+      return { ok: false, reason: 'busy', faces: 0 };
+    }
+    const token = state.imageLoadToken;
+    state.detectingEyes = true;
+    if (autoDetectBtn) {
+      autoDetectBtn.disabled = true;
+      autoDetectBtn.textContent = 'Detecting…';
+    }
+    if (manual) {
+      calSaveStatus.textContent = 'Loading MediaPipe detector…';
+    }
+
+    try {
+      const landmarker = await ensureFaceLandmarker();
+      // Abort if user switched images while CDN/model was downloading
+      if (token !== state.imageLoadToken) {
+        return { ok: false, reason: 'stale', faces: 0 };
+      }
+      const result = landmarker.detect(origCanvas);
+      const faces = result && Array.isArray(result.faceLandmarks) ? result.faceLandmarks : [];
+      if (!faces.length || faces[0].length < 468) {
+        calSaveStatus.textContent = 'No face found — fine-tune manually';
+        showToast('No face detected — fine-tune eyes in Calibrate [C].', 3200);
+        return { ok: false, reason: 'no_face', faces: 0 };
+      }
+
+      const lm = faces[0];
+      const leftEye = extractEyeFromLandmarks(lm, MP_EYES.left, state.natW, state.natH);
+      const rightEye = extractEyeFromLandmarks(lm, MP_EYES.right, state.natW, state.natH);
+
+      if (leftEye && rightEye && hasValidCalibrationShape({ eyes: { left: leftEye, right: rightEye } })) {
+        state.calibration.eyes.left = leftEye;
+        state.calibration.eyes.right = rightEye;
+        rebuildAllEyeCaches();
+        mosaicEngine.eyeRects = computeEyeCellRects();
+        scheduleSaveCalibration(true);
+        calSaveStatus.textContent = 'Eyes auto-detected & saved';
+        showToast('Eyes auto-detected! Fine-tune in Calibrate [C].', 2800);
+        return { ok: true, reason: 'detected', faces: faces.length };
+      }
+      showToast('Invalid landmarks returned — fine-tune in Calibrate [C].', 3000);
+      return { ok: false, reason: 'invalid_landmarks', faces: faces.length };
+    } catch (err) {
+      // Safe graceful fallback: never crash, never touch existing calibration
+      if (token === state.imageLoadToken) {
+        calSaveStatus.textContent = 'Auto-detect unavailable — kept saved alignment';
+        showToast('Auto-Detect unavailable offline — fine-tune in Calibrate [C].', 3400);
+      }
+      return { ok: false, reason: 'error', error: String(err && err.message || err), faces: 0 };
+    } finally {
+      state.detectingEyes = false;
+      if (autoDetectBtn) {
+        autoDetectBtn.disabled = false;
+        autoDetectBtn.textContent = 'Auto-Detect Eyes';
+      }
+    }
   }
 
   function updateCalSwatches() {
@@ -1308,39 +1572,72 @@
   }
 
   function renderStage1() {
-    if (!state.imageLoaded) return;
+    if (!state.imageLoaded) return false;
     if (state.maskDirty) rebuildProtectLayers();
-
-    // Start fresh every frame from untouched native-resolution original image
-    stageCtx.drawImage(origCanvas, 0, 0);
 
     const leftEye = state.eyeCache.left;
     const rightEye = state.eyeCache.right;
-    const gx = state.gazeEnabled ? state.gaze.curX : 0;
-    const gy = state.gazeEnabled ? state.gaze.curY : 0;
+    const activeGaze = state.gazeEnabled && !state.calibrating;
+    const gx = activeGaze ? state.gaze.curX : 0;
+    const gy = activeGaze ? state.gaze.curY : 0;
+    const bL = state.blinkEnabled
+      ? (state.blink.forcedAmount !== null ? state.blink.forcedAmount : state.blink.leftAmount)
+      : 0;
+    const bR = state.blinkEnabled
+      ? (state.blink.forcedAmount !== null ? state.blink.forcedAmount : state.blink.rightAmount)
+      : 0;
+
+    // Skip expensive full native redraw if nothing in Stage 1 changed meaningfully
+    const gazeShiftThreshold = 0.008;
+    const blinkThreshold = 0.002;
+    const gazeChanged = Math.abs(gx - state.lastStageGazeX) > gazeShiftThreshold ||
+                        Math.abs(gy - state.lastStageGazeY) > gazeShiftThreshold;
+    const blinkChanged = Math.abs(bL - state.lastStageBlinkL) > blinkThreshold ||
+                         Math.abs(bR - state.lastStageBlinkR) > blinkThreshold ||
+                         (bL <= blinkThreshold && state.lastStageBlinkL > blinkThreshold) ||
+                         (bR <= blinkThreshold && state.lastStageBlinkR > blinkThreshold);
+
+    if (!state.stageDirty && !gazeChanged && !blinkChanged) {
+      return false;
+    }
+
+    // Start fresh from untouched native-resolution original image
+    stageCtx.drawImage(origCanvas, 0, 0);
 
     // 1. Apply subtle cursor gaze tracking strictly inside open eye polygons
-    if (state.gazeEnabled && !state.calibrating) {
+    if (activeGaze) {
       if (leftEye) renderEyeGaze(stageCtx, leftEye, gx, gy);
       if (rightEye) renderEyeGaze(stageCtx, rightEye, gx, gy);
     }
 
-    // 2. Apply realistic textured eyelid blink per eye
-    const bL = state.blink.forcedAmount !== null ? state.blink.forcedAmount : state.blink.leftAmount;
-    const bR = state.blink.forcedAmount !== null ? state.blink.forcedAmount : state.blink.rightAmount;
-    if (leftEye && bL > 0.002) renderEyeBlink(stageCtx, leftEye, bL);
-    if (rightEye && bR > 0.002) renderEyeBlink(stageCtx, rightEye, bR);
+    // 2. Apply realistic textured eyelid blink per eye (COMPLETELY bypassed when Blink: OFF!)
+    if (state.blinkEnabled) {
+      if (leftEye && bL > 0.002) renderEyeBlink(stageCtx, leftEye, bL);
+      if (rightEye && bR > 0.002) renderEyeBlink(stageCtx, rightEye, bR);
+    }
 
-    // 3. Re-composite untouched foreground Protect Mask pixels (Krishna's crown, peacock feather, curls, Radha's head)
-    if (state.hasProtectMaskPixels) {
+    // 3. Re-composite untouched foreground Protect Mask pixels (only when eyes were actually modified)
+    if (state.hasProtectMaskPixels && (activeGaze || (state.blinkEnabled && (bL > 0.002 || bR > 0.002)))) {
       stageCtx.drawImage(protectFgCanvas, 0, 0);
     }
+
+    state.stageDirty = false;
+    state.lastStageGazeX = gx;
+    state.lastStageGazeY = gy;
+    state.lastStageBlinkL = bL;
+    state.lastStageBlinkR = bR;
+    state.stageVersion++;
+    return true;
   }
 
   /* =========================================================================
    * Blink Timing State Machine (Physiological Asymmetric Curve)
    * ========================================================================= */
   function triggerManualBlink(strength = 1.0) {
+    if (!state.blinkEnabled) {
+      showToast('Blink is OFF — press B to turn ON');
+      return;
+    }
     state.blink.active = true;
     state.blink.elapsed = 0;
     state.blink.strength = strength;
@@ -1373,7 +1670,12 @@
   function updateBlinkAndGaze(dt, nowSec) {
     const bl = state.blink;
 
-    if (bl.forcedAmount !== null) {
+    if (!state.blinkEnabled) {
+      bl.active = false;
+      bl.forcedAmount = null;
+      bl.leftAmount = 0;
+      bl.rightAmount = 0;
+    } else if (bl.forcedAmount !== null) {
       bl.leftAmount = bl.forcedAmount;
       bl.rightAmount = bl.forcedAmount;
     } else if (bl.active) {
@@ -1516,8 +1818,8 @@
     const amount = state.sparkleAmount;
     if (amount <= 0.01 || !state.isDefaultArtwork) return;
 
-    const bL = state.blink.forcedAmount !== null ? state.blink.forcedAmount : state.blink.leftAmount;
-    const bR = state.blink.forcedAmount !== null ? state.blink.forcedAmount : state.blink.rightAmount;
+    const bL = state.blinkEnabled ? (state.blink.forcedAmount !== null ? state.blink.forcedAmount : state.blink.leftAmount) : 0;
+    const bR = state.blinkEnabled ? (state.blink.forcedAmount !== null ? state.blink.forcedAmount : state.blink.rightAmount) : 0;
 
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
@@ -1571,7 +1873,12 @@
   }
 
   /* =========================================================================
-   * Stage 2: Colored ASCII & Dots Renderer + Typed-Array Spring Particle Reveal
+   * Stage 2: Fast Pre-Rendered Glyph/Dot Atlas + Uint32Array Blitter
+   *   - Zero fillText() & zero rgb(...) string churn per frame
+   *   - Dirty-region caching: idle reuses cached canvas in 1 drawImage()
+   *   - Blink/gaze redraws only the 2 eye bounding boxes
+   *   - Cursor hover redraws only the active hover bounding box
+   *   - Chroma-preserving luminance tone mapping (zero hue shift!)
    * ========================================================================= */
   const particleSys = {
     cols: 0,
@@ -1588,104 +1895,347 @@
     tx: null,
     ty: null,
     delay: null,
+    // Hover spring displacement buffers (in framebuffer pixel units)
+    dispX: null,
+    dispY: null,
+    dispVx: null,
+    dispVy: null,
+    glowAmt: null,
     scatterTime: 0,
     scattering: false,
     settled: true
   };
 
-  // Quantized color string cache so thousands of ASCII/Dot draws avoid GC churn
-  const colorCache = new Map();
-  function fastRgbString(r, g, b) {
-    const rq = r & 252;
-    const gq = g & 252;
-    const bq = b & 252;
-    const key = (rq << 16) | (gq << 8) | bq;
-    let s = colorCache.get(key);
-    if (!s) {
-      s = `rgb(${rq},${gq},${bq})`;
-      if (colorCache.size > 24000) colorCache.clear();
-      colorCache.set(key, s);
+  const mosaicEngine = {
+    bufW: 0,
+    bufH: 0,
+    cols: 0,
+    rows: 0,
+    atlasKey: '',
+    cellW: 0, // integer cell width in framebuffer pixels
+    cellH: 0, // integer cell height in framebuffer pixels
+    cellX: null, // Int32Array[cols]
+    cellY: null, // Int32Array[rows]
+    glyphs: [], // Array of Uint8Array(cellW * cellH) alpha masks
+    dotMasks: [], // Array of Uint8Array(cellW * cellH) anti-aliased circle masks
+    avgCoverage: 0,
+    basePixels: null, // Uint32Array of undisturbed frame (with current eye blink/gaze)
+    displayPixels: null, // Uint32Array backed by gridImageData.data
+    gridImageData: null,
+    toneLutKey: '',
+    toneLut: new Float32Array(256), // Y(0..255) -> target luminance(0..1)
+    samplePixels: null,
+    fullDirty: true,
+    lastStageVersion: -1,
+    prevHoverRect: null,
+    hoverWasActive: false,
+    eyeRects: [] // cached [c0, r0, c1, r1] for left & right eyes
+  };
+
+  // Chroma-preserving scalar luminance packing into Uint32 (opaque alpha = 255)
+  function packRgba(r, g, b) {
+    return IS_LITTLE_ENDIAN
+      ? ((255 << 24) | (b << 16) | (g << 8) | r) >>> 0
+      : ((r << 24) | (g << 16) | (b << 8) | 255) >>> 0;
+  }
+
+  function rebuildToneLut() {
+    // Dark mode ONLY adjusts background black-floor cutoff — never dims midtones or shifts colors!
+    const bright = state.brightness;
+    const contrast = state.contrast;
+    const invGamma = 1 / Math.max(0.2, state.gamma);
+    const key = `${bright.toFixed(3)}:${contrast.toFixed(3)}:${invGamma.toFixed(3)}:${state.blackCutoff}:${state.darkBoost ? 1 : 0}`;
+    if (mosaicEngine.toneLutKey === key) return false;
+    mosaicEngine.toneLutKey = key;
+
+    const lut = mosaicEngine.toneLut;
+    for (let i = 0; i < 256; i++) {
+      let y = i / 255;
+      // Shape scalar luminance (gamma > 1 lifts midtones, preserving R:G:B hue ratio!)
+      y = Math.pow(y, invGamma);
+      // Contrast pivoted cleanly around 0.5 in luminance space
+      y = clamp((y - 0.5) * contrast + 0.5, 0, 1);
+      // Brightness scales luminance cleanly (clamped uniformly later by max-channel ratio)
+      lut[i] = y * bright;
     }
-    return s;
+    return true;
   }
 
   function activeCharset() {
     const raw = state.charsetPreset === 'custom' ? state.customCharset : state.charsetPreset;
-    return raw && raw.length ? raw : '017?';
+    return raw && raw.length ? raw : '017?89';
+  }
+
+  function computeEyeCellRects() {
+    const rects = [];
+    const cols = mosaicEngine.cols;
+    const rows = mosaicEngine.rows;
+    if (!cols || !rows) return rects;
+    const padX = Math.max(3, Math.ceil(cols * 0.015));
+    const padY = Math.max(3, Math.ceil(rows * 0.025));
+
+    for (const side of ['left', 'right']) {
+      const e = state.calibration.eyes[side];
+      if (!e) continue;
+      let minX = Math.min(e.outer.x, e.inner.x, e.iris.x - e.iris.r);
+      let maxX = Math.max(e.outer.x, e.inner.x, e.iris.x + e.iris.r);
+      let minY = Math.min(e.outer.y, e.inner.y, e.iris.y - e.iris.r * 1.4);
+      let maxY = Math.max(e.outer.y, e.inner.y, e.iris.y + e.iris.r * 1.4);
+      for (const p of e.upper) { minY = Math.min(minY, p.y - 0.032); maxY = Math.max(maxY, p.y); }
+      for (const p of e.lower) { maxY = Math.max(maxY, p.y + 0.025); }
+      const c0 = clamp(Math.floor(minX * cols) - padX, 0, cols - 1);
+      const c1 = clamp(Math.ceil(maxX * cols) + padX, 0, cols - 1);
+      const r0 = clamp(Math.floor(minY * rows) - padY, 0, rows - 1);
+      const r1 = clamp(Math.ceil(maxY * rows) + padY, 0, rows - 1);
+      rects.push([c0, r0, c1, r1]);
+    }
+    return rects;
+  }
+
+  function buildGlyphAtlas(cellW, cellH, chars, fillBoldness, isDots) {
+    const key = `${cellW}x${cellH}:${fillBoldness.toFixed(2)}:${isDots ? 'dots' : chars}`;
+    if (mosaicEngine.atlasKey === key && (isDots ? mosaicEngine.dotMasks.length : mosaicEngine.glyphs.length)) {
+      return false;
+    }
+    mosaicEngine.atlasKey = key;
+    mosaicEngine.cellW = cellW;
+    mosaicEngine.cellH = cellH;
+
+    if (isDots) {
+      // Pre-render 8 smooth anti-aliased circle masks scaled by Fill/Boldness
+      const levels = 8;
+      const masks = new Array(levels);
+      const cx = (cellW - 1) * 0.5;
+      const cy = (cellH - 1) * 0.5;
+      const baseMaxR = Math.min(cellW, cellH) * 0.5 * clamp(0.72 + (fillBoldness - 0.6) * 0.36, 0.55, 1.04);
+      let covSum = 0;
+
+      for (let lv = 0; lv < levels; lv++) {
+        const f = levels > 1 ? lv / (levels - 1) : 1;
+        const rad = Math.max(0.8, baseMaxR * (0.48 + 0.52 * f));
+        const mask = new Uint8Array(cellW * cellH);
+        let filled = 0;
+        for (let y = 0; y < cellH; y++) {
+          const dy = y - cy;
+          for (let x = 0; x < cellW; x++) {
+            const dx = x - cx;
+            const d = Math.hypot(dx, dy);
+            const cov = clamp(rad + 0.5 - d, 0, 1);
+            const a = Math.round(cov * 255);
+            mask[y * cellW + x] = a;
+            filled += cov;
+          }
+        }
+        masks[lv] = mask;
+        covSum += filled / (cellW * cellH);
+      }
+      mosaicEngine.dotMasks = masks;
+      mosaicEngine.avgCoverage = covSum / levels;
+      return true;
+    }
+
+    // Supersampled (2x) bold monospace glyph alpha atlas — eliminates empty ascender/descender gaps!
+    const ss = 2;
+    const sw = cellW * ss;
+    const sh = cellH * ss;
+    const tmp = document.createElement('canvas');
+    tmp.width = sw;
+    tmp.height = sh;
+    const tctx = tmp.getContext('2d', { willReadFrequently: true });
+
+    // Digits & uppercase glyphs only occupy ~70% of font em-height, so size up cleanly to fill the cell
+    const fontScale = clamp(1.0 + (fillBoldness - 1.0) * 0.24, 0.84, 1.22);
+    const fontPx = Math.max(9, Math.round(Math.min(sh * 1.24, sw * 1.56) * fontScale));
+    const weight = fillBoldness >= 0.80 ? 800 : 700;
+    const strokeW = fillBoldness > 0.78
+      ? Math.min(sw * 0.16, (fillBoldness - 0.72) * ss * Math.max(0.75, cellW * 0.13))
+      : 0;
+    // Slight gamma crispness on anti-aliased edges boosts perceived brightness without destroying counters
+    const alphaExp = clamp(1.0 - (fillBoldness - 0.85) * 0.45, 0.56, 1.0);
+
+    const masks = new Array(chars.length);
+    let covSum = 0;
+    let nonSpace = 0;
+
+    for (let i = 0; i < chars.length; i++) {
+      const ch = chars[i];
+      const mask = new Uint8Array(cellW * cellH);
+      if (ch !== ' ') {
+        tctx.clearRect(0, 0, sw, sh);
+        tctx.font = `${weight} ${fontPx}px "Cascadia Mono", "Consolas", "SF Mono", "Courier New", monospace`;
+        tctx.textAlign = 'center';
+        tctx.textBaseline = 'middle';
+        tctx.fillStyle = '#ffffff';
+        tctx.lineJoin = 'round';
+        tctx.lineCap = 'round';
+
+        const mx = sw * 0.5;
+        const my = sh * 0.56;
+        if (strokeW > 0.05) {
+          tctx.strokeStyle = '#ffffff';
+          tctx.lineWidth = strokeW;
+          tctx.strokeText(ch, mx, my);
+        }
+        tctx.fillText(ch, mx, my);
+
+        const img = tctx.getImageData(0, 0, sw, sh).data;
+        let filled = 0;
+        for (let y = 0; y < cellH; y++) {
+          const y0 = y * 2;
+          const y1 = y0 + 1;
+          for (let x = 0; x < cellW; x++) {
+            const x0 = x * 2;
+            const x1 = x0 + 1;
+            const aSum = img[(y0 * sw + x0) * 4 + 3] +
+                         img[(y0 * sw + x1) * 4 + 3] +
+                         img[(y1 * sw + x0) * 4 + 3] +
+                         img[(y1 * sw + x1) * 4 + 3];
+            let a = aSum * 0.25;
+            if (a > 0 && alphaExp < 0.99) {
+              a = Math.pow(a / 255, alphaExp) * 255;
+            }
+            const ai = clamp(Math.round(a), 0, 255);
+            mask[y * cellW + x] = ai;
+            filled += ai / 255;
+          }
+        }
+        covSum += filled / (cellW * cellH);
+        nonSpace++;
+      }
+      masks[i] = mask;
+    }
+
+    mosaicEngine.glyphs = masks;
+    mosaicEngine.avgCoverage = nonSpace > 0 ? covSum / nonSpace : 0.5;
+    return true;
   }
 
   function ensureParticleGrid(dr) {
+    const isDots = state.style === 'dots';
     const baseStep = Math.max(4, state.glyphSize * state.asciiGap);
-    const cellW = baseStep;
-    const cellH = state.style === 'ascii' ? baseStep * 1.12 : baseStep;
-    const cols = clamp(Math.floor(dr.w / cellW), 24, 240);
-    const rows = clamp(Math.floor(dr.h / cellH), 16, 150);
-    const gridKey = `${cols}x${rows}:${Math.round(dr.x)}:${Math.round(dr.y)}:${Math.round(dr.w)}:${Math.round(dr.h)}:${state.style}`;
+    const cellWcss = baseStep;
+    const cellHcss = isDots ? baseStep : baseStep * 1.12;
+    // Crisp responsive grid density (160–200 columns on standard displays, adjustable via slider)
+    const maxCols = 200;
+    const maxRows = 135;
+    const cols = clamp(Math.floor(dr.w / cellWcss), 24, maxCols);
+    const rows = clamp(Math.floor(dr.h / cellHcss), 16, maxRows);
 
-    if (particleSys.key === gridKey && particleSys.tx) return;
+    const dpr = state.asciiDpr;
+    const bufW = Math.max(cols, Math.round(dr.w * dpr));
+    const bufH = Math.max(rows, Math.round(dr.h * dpr));
+    const pixCellW = Math.max(3, Math.ceil(bufW / cols));
+    const pixCellH = Math.max(3, Math.ceil(bufH / rows));
 
-    const count = cols * rows;
-    particleSys.cols = cols;
-    particleSys.rows = rows;
-    particleSys.count = count;
-    particleSys.cellW = dr.w / cols;
-    particleSys.cellH = dr.h / rows;
-    particleSys.key = gridKey;
+    const gridKey = `${cols}x${rows}:${bufW}x${bufH}:${Math.round(dr.x)}:${Math.round(dr.y)}:${state.style}`;
+    const changedGrid = particleSys.key !== gridKey || !particleSys.tx;
 
-    if (!particleSys.px || particleSys.px.length !== count) {
-      particleSys.px = new Float32Array(count);
-      particleSys.py = new Float32Array(count);
-      particleSys.vx = new Float32Array(count);
-      particleSys.vy = new Float32Array(count);
-      particleSys.tx = new Float32Array(count);
-      particleSys.ty = new Float32Array(count);
-      particleSys.delay = new Float32Array(count);
-    }
+    if (changedGrid) {
+      const count = cols * rows;
+      particleSys.cols = cols;
+      particleSys.rows = rows;
+      particleSys.count = count;
+      particleSys.cellW = dr.w / cols;
+      particleSys.cellH = dr.h / rows;
+      particleSys.key = gridKey;
 
-    const cw = particleSys.cellW;
-    const ch = particleSys.cellH;
-    for (let r = 0; r < rows; r++) {
-      const y = dr.y + (r + 0.5) * ch;
-      for (let c = 0; c < cols; c++) {
-        const i = r * cols + c;
-        const x = dr.x + (c + 0.5) * cw;
-        particleSys.tx[i] = x;
-        particleSys.ty[i] = y;
-        if (!particleSys.scattering) {
-          particleSys.px[i] = x;
-          particleSys.py[i] = y;
-          particleSys.vx[i] = 0;
-          particleSys.vy[i] = 0;
+      mosaicEngine.cols = cols;
+      mosaicEngine.rows = rows;
+      mosaicEngine.bufW = bufW;
+      mosaicEngine.bufH = bufH;
+
+      const cellX = new Int32Array(cols);
+      const cellY = new Int32Array(rows);
+      for (let c = 0; c < cols; c++) cellX[c] = Math.round((c * bufW) / cols);
+      for (let r = 0; r < rows; r++) cellY[r] = Math.round((r * bufH) / rows);
+      mosaicEngine.cellX = cellX;
+      mosaicEngine.cellY = cellY;
+
+      if (gridCacheCanvas.width !== bufW || gridCacheCanvas.height !== bufH) {
+        gridCacheCanvas.width = bufW;
+        gridCacheCanvas.height = bufH;
+        mosaicEngine.gridImageData = gridCacheCtx.createImageData(bufW, bufH);
+        mosaicEngine.displayPixels = new Uint32Array(mosaicEngine.gridImageData.data.buffer);
+        mosaicEngine.basePixels = new Uint32Array(bufW * bufH);
+      } else if (!mosaicEngine.basePixels || mosaicEngine.basePixels.length !== bufW * bufH) {
+        mosaicEngine.gridImageData = gridCacheCtx.createImageData(bufW, bufH);
+        mosaicEngine.displayPixels = new Uint32Array(mosaicEngine.gridImageData.data.buffer);
+        mosaicEngine.basePixels = new Uint32Array(bufW * bufH);
+      }
+
+      if (!particleSys.px || particleSys.px.length !== count) {
+        particleSys.px = new Float32Array(count);
+        particleSys.py = new Float32Array(count);
+        particleSys.vx = new Float32Array(count);
+        particleSys.vy = new Float32Array(count);
+        particleSys.tx = new Float32Array(count);
+        particleSys.ty = new Float32Array(count);
+        particleSys.delay = new Float32Array(count);
+        particleSys.dispX = new Float32Array(count);
+        particleSys.dispY = new Float32Array(count);
+        particleSys.dispVx = new Float32Array(count);
+        particleSys.dispVy = new Float32Array(count);
+        particleSys.glowAmt = new Float32Array(count);
+      } else {
+        particleSys.dispX.fill(0);
+        particleSys.dispY.fill(0);
+        particleSys.dispVx.fill(0);
+        particleSys.dispVy.fill(0);
+        particleSys.glowAmt.fill(0);
+      }
+
+      for (let r = 0; r < rows; r++) {
+        const y = cellY[r];
+        for (let c = 0; c < cols; c++) {
+          const i = r * cols + c;
+          const x = cellX[c];
+          particleSys.tx[i] = x;
+          particleSys.ty[i] = y;
+          if (!particleSys.scattering) {
+            particleSys.px[i] = x;
+            particleSys.py[i] = y;
+            particleSys.vx[i] = 0;
+            particleSys.vy[i] = 0;
+          }
         }
       }
+
+      if (sampleCanvas.width !== cols || sampleCanvas.height !== rows) {
+        sampleCanvas.width = cols;
+        sampleCanvas.height = rows;
+      }
+      mosaicEngine.eyeRects = computeEyeCellRects();
+      mosaicEngine.prevHoverRect = null;
+      mosaicEngine.hoverWasActive = false;
+      mosaicEngine.fullDirty = true;
     }
-    if (sampleCanvas.width !== cols || sampleCanvas.height !== rows) {
-      sampleCanvas.width = cols;
-      sampleCanvas.height = rows;
+
+    const atlasChanged = buildGlyphAtlas(pixCellW, pixCellH, activeCharset(), state.fillBoldness, isDots);
+    if (atlasChanged) {
+      mosaicEngine.fullDirty = true;
     }
   }
 
   function triggerParticleScatter() {
     ensureParticleGrid(state.drawRect);
     const { count, tx, ty, px, py, vx, vy, delay } = particleSys;
-    const dr = state.drawRect;
-    const cx = dr.x + dr.w * 0.5;
-    const cy = dr.y + dr.h * 0.42;
-    const maxR = Math.hypot(dr.w, dr.h) * 0.6;
+    const bw = mosaicEngine.bufW;
+    const bh = mosaicEngine.bufH;
+    const cx = bw * 0.5;
+    const cy = bh * 0.42;
+    const maxR = Math.hypot(bw, bh) * 0.6;
 
     for (let i = 0; i < count; i++) {
       const dx = tx[i] - cx;
       const dy = ty[i] - cy;
       const dist = Math.hypot(dx, dy) + 1;
       const ang = Math.atan2(dy, dx) + (Math.random() - 0.5) * 1.15;
-      const burst = (180 + Math.random() * 520) * (0.5 + 0.8 * (dist / maxR));
-      // Launch particles outward from home position with swirling drift, then spring cleanly back
-      px[i] = tx[i] + Math.cos(ang) * burst * 0.58 + (Math.random() - 0.5) * 140;
-      py[i] = ty[i] + Math.sin(ang) * burst * 0.58 + (Math.random() - 0.5) * 140;
-      vx[i] = Math.cos(ang + 0.8) * (120 + Math.random() * 260);
-      vy[i] = Math.sin(ang + 0.8) * (120 + Math.random() * 260);
-      // Stagger assembly slightly from center eyes outward (~0..0.48s)
-      delay[i] = (dist / maxR) * 0.34 + Math.random() * 0.16;
+      const burst = (160 + Math.random() * 440) * (bw / 1280) * (0.5 + 0.8 * (dist / maxR));
+      px[i] = tx[i] + Math.cos(ang) * burst * 0.56 + (Math.random() - 0.5) * 120;
+      py[i] = ty[i] + Math.sin(ang) * burst * 0.56 + (Math.random() - 0.5) * 120;
+      vx[i] = Math.cos(ang + 0.8) * (120 + Math.random() * 240);
+      vy[i] = Math.sin(ang + 0.8) * (120 + Math.random() * 240);
+      delay[i] = (dist / maxR) * 0.30 + Math.random() * 0.14;
     }
     particleSys.scatterTime = 0;
     particleSys.scattering = true;
@@ -1693,21 +2243,19 @@
   }
 
   function stepParticles(dt) {
-    if (!particleSys.scattering || particleSys.settled) return;
+    if (!particleSys.scattering || particleSys.settled) return false;
 
     const clampedDt = Math.min(dt, 0.033);
     particleSys.scatterTime += clampedDt;
     const tNow = particleSys.scatterTime;
 
     const { count, px, py, vx, vy, tx, ty, delay } = particleSys;
-    // Critically damped spring calibrated for crisp ~1.8s - 2.4s settle
     const k = 32.0;
     const damping = 0.82;
     let maxErr = 0;
 
     for (let i = 0; i < count; i++) {
       if (tNow < delay[i]) {
-        // Brief outward coast before snapping into spring attraction
         px[i] += vx[i] * clampedDt * 0.45;
         py[i] += vy[i] * clampedDt * 0.45;
         vx[i] *= 0.94;
@@ -1726,7 +2274,7 @@
       if (err > maxErr) maxErr = err;
     }
 
-    if (maxErr < 0.45 && tNow > 1.2) {
+    if (maxErr < 0.45 && tNow > 1.1) {
       for (let i = 0; i < count; i++) {
         px[i] = tx[i];
         py[i] = ty[i];
@@ -1735,115 +2283,572 @@
       }
       particleSys.scattering = false;
       particleSys.settled = true;
+      mosaicEngine.fullDirty = true;
+    }
+    return true;
+  }
+
+  // Fast overwrite blit of a cell glyph/dot onto opaque pure-black buffer
+  function blitMaskReplace(dst, bufW, bufH, x0, y0, mask, cw, ch, r, g, b) {
+    const startX = x0 < 0 ? -x0 : 0;
+    const startY = y0 < 0 ? -y0 : 0;
+    const endX = x0 + cw > bufW ? bufW - x0 : cw;
+    const endY = y0 + ch > bufH ? bufH - y0 : ch;
+    if (startX >= endX || startY >= endY) return;
+
+    const fullPack = packRgba(r, g, b);
+    for (let my = startY; my < endY; my++) {
+      let dIdx = (y0 + my) * bufW + (x0 + startX);
+      let mIdx = my * cw + startX;
+      for (let mx = startX; mx < endX; mx++, dIdx++, mIdx++) {
+        const a = mask[mIdx];
+        if (a === 0) continue;
+        if (a === 255) {
+          dst[dIdx] = fullPack;
+        } else {
+          const pr = (r * a + 127) >> 8;
+          const pg = (g * a + 127) >> 8;
+          const pb = (b * a + 127) >> 8;
+          dst[dIdx] = IS_LITTLE_ENDIAN
+            ? ((255 << 24) | (pb << 16) | (pg << 8) | pr) >>> 0
+            : ((pr << 24) | (pg << 16) | (pb << 8) | 255) >>> 0;
+        }
+      }
     }
   }
 
-  function renderMosaic(ctx, dr, dt, isDots) {
+  // Max-channel composite blit so overlapping displaced/scattered glyphs never punch black holes!
+  function blitMaskMax(dst, bufW, bufH, x0, y0, mask, cw, ch, r, g, b) {
+    const startX = x0 < 0 ? -x0 : 0;
+    const startY = y0 < 0 ? -y0 : 0;
+    const endX = x0 + cw > bufW ? bufW - x0 : cw;
+    const endY = y0 + ch > bufH ? bufH - y0 : ch;
+    if (startX >= endX || startY >= endY) return;
+
+    for (let my = startY; my < endY; my++) {
+      let dIdx = (y0 + my) * bufW + (x0 + startX);
+      let mIdx = my * cw + startX;
+      for (let mx = startX; mx < endX; mx++, dIdx++, mIdx++) {
+        const a = mask[mIdx];
+        if (a === 0) continue;
+        const sr = a === 255 ? r : ((r * a + 127) >> 8);
+        const sg = a === 255 ? g : ((g * a + 127) >> 8);
+        const sb = a === 255 ? b : ((b * a + 127) >> 8);
+        const cur = dst[dIdx];
+        if (cur === 0xff000000) {
+          dst[dIdx] = IS_LITTLE_ENDIAN
+            ? ((255 << 24) | (sb << 16) | (sg << 8) | sr) >>> 0
+            : ((sr << 24) | (sg << 16) | (sb << 8) | 255) >>> 0;
+        } else {
+          let dr, dg, db;
+          if (IS_LITTLE_ENDIAN) {
+            dr = cur & 255;
+            dg = (cur >> 8) & 255;
+            db = (cur >> 16) & 255;
+          } else {
+            dr = (cur >> 24) & 255;
+            dg = (cur >> 16) & 255;
+            db = (cur >> 8) & 255;
+          }
+          const nr = sr > dr ? sr : dr;
+          const ng = sg > dg ? sg : dg;
+          const nb = sb > db ? sb : db;
+          dst[dIdx] = IS_LITTLE_ENDIAN
+            ? ((255 << 24) | (nb << 16) | (ng << 8) | nr) >>> 0
+            : ((nr << 24) | (ng << 16) | (nb << 8) | 255) >>> 0;
+        }
+      }
+    }
+  }
+
+  function clearBufRect(dst, bufW, x0, y0, w, h) {
+    const black = 0xff000000;
+    const xEnd = x0 + w;
+    for (let y = y0; y < y0 + h; y++) {
+      dst.fill(black, y * bufW + x0, y * bufW + xEnd);
+    }
+  }
+
+  function copyBufRect(dst, src, bufW, x0, y0, w, h) {
+    for (let y = y0; y < y0 + h; y++) {
+      const start = y * bufW + x0;
+      dst.set(src.subarray(start, start + w), start);
+    }
+  }
+
+  // Exact chroma-preserving RGB scaling: R:G:B ratios strictly locked (0° hue shift!)
+  function mapCellColor(r0, g0, b0, cutoff, lut, extraGain, outRgb) {
+    const maxC = r0 > g0 ? (r0 > b0 ? r0 : b0) : (g0 > b0 ? g0 : b0);
+    if (maxC === 0) return false;
+    const y255 = 0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0;
+    if (y255 < cutoff) return false;
+
+    const yNorm = y255 / 255;
+    const yi = clamp(Math.round(y255), 0, 255);
+    const targetY = lut[yi] * extraGain;
+    // Uniform scalar scale keeps exact R:G:B hue ratios locked!
+    const rawScale = targetY / Math.max(yNorm, 1e-4);
+    const maxScale = 255 / maxC;
+    const s = rawScale < maxScale ? rawScale : maxScale;
+
+    outRgb[0] = clamp(Math.round(r0 * s), 0, 255);
+    outRgb[1] = clamp(Math.round(g0 * s), 0, 255);
+    outRgb[2] = clamp(Math.round(b0 * s), 0, 255);
+    return true;
+  }
+
+  const tmpRgb = [0, 0, 0];
+
+  function paintBaseCellRegion(c0, r0, c1, r1, isDots, chars, cutoff, lut, dst) {
+    const cols = mosaicEngine.cols;
+    const bufW = mosaicEngine.bufW;
+    const bufH = mosaicEngine.bufH;
+    const cw = mosaicEngine.cellW;
+    const ch = mosaicEngine.cellH;
+    const cellX = mosaicEngine.cellX;
+    const cellY = mosaicEngine.cellY;
+    const pixels = mosaicEngine.samplePixels;
+    const isClassicRamp = state.charsetPreset === ' .:-=+*#%@';
+    const charLen = chars.length;
+    const glyphs = mosaicEngine.glyphs;
+    const dotMasks = mosaicEngine.dotMasks;
+    const dotMaxIdx = dotMasks.length - 1;
+
+    const px0 = cellX[c0];
+    const py0 = cellY[r0];
+    const px1 = c1 + 1 < cols ? cellX[c1 + 1] : bufW;
+    const py1 = r1 + 1 < mosaicEngine.rows ? cellY[r1 + 1] : bufH;
+    clearBufRect(dst, bufW, px0, py0, px1 - px0, py1 - py0);
+
+    let drawn = 0;
+    for (let r = r0; r <= r1; r++) {
+      const y = cellY[r];
+      const rowBase = r * cols;
+      for (let c = c0; c <= c1; c++) {
+        const i = rowBase + c;
+        const p = i * 4;
+        if (!mapCellColor(pixels[p], pixels[p + 1], pixels[p + 2], cutoff, lut, 1.0, tmpRgb)) continue;
+        const cr = tmpRgb[0], cg = tmpRgb[1], cb = tmpRgb[2];
+
+        let mask;
+        if (isDots) {
+          const lum = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
+          const li = clamp(Math.round((lum / 255) * dotMaxIdx), 0, dotMaxIdx);
+          mask = dotMasks[li];
+        } else {
+          const lum = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
+          const ci = isClassicRamp
+            ? clamp(Math.floor((lum / 255) * (charLen - 1)), 0, charLen - 1)
+            : (r * 3 + c + (lum > 185 ? 1 : 0)) % charLen;
+          if (chars[ci] === ' ') continue;
+          mask = glyphs[ci];
+        }
+        blitMaskReplace(dst, bufW, bufH, cellX[c], y, mask, cw, ch, cr, cg, cb);
+        drawn++;
+      }
+    }
+    return drawn;
+  }
+
+  // Hover pointer coordinates stored in drawRect-relative CSS pixels (resolution-independent)
+  function updateHoverPointer(dt, dr) {
+    const h = state.hover;
+    const effectOn = state.hoverEffect !== 'off' && state.hoverStrength > 0.01 && !state.calibrating;
+    const targetIntensity = (effectOn && state.pointer.inside) ? 1.0 : 0.0;
+    const follow = 1 - Math.exp(-dt * 12.0);
+    h.intensity = lerp(h.intensity, targetIntensity, follow);
+    if (h.intensity < 0.005 && targetIntensity === 0) h.intensity = 0;
+
+    const tx = state.pointer.screenX - dr.x;
+    const ty = state.pointer.screenY - dr.y;
+    const prevX = h.curX;
+    const prevY = h.curY;
+    if (h.intensity < 0.05 && targetIntensity === 1.0) {
+      h.curX = tx;
+      h.curY = ty;
+    } else {
+      const pFollow = 1 - Math.exp(-dt * 18.0);
+      h.curX = lerp(h.curX, tx, pFollow);
+      h.curY = lerp(h.curY, ty, pFollow);
+    }
+    h.velX = (h.curX - prevX) / Math.max(0.004, dt);
+    h.velY = (h.curY - prevY) / Math.max(0.004, dt);
+  }
+
+  function renderMosaic(ctx, dr, dt, nowSec, isDots, stageUpdated) {
     ensureParticleGrid(dr);
-    stepParticles(dt);
+    const toneChanged = rebuildToneLut();
 
-    const { cols, rows, cellW, cellH, px, py } = particleSys;
+    const cols = mosaicEngine.cols;
+    const rows = mosaicEngine.rows;
+    const bufW = mosaicEngine.bufW;
+    const bufH = mosaicEngine.bufH;
+    const cw = mosaicEngine.cellW;
+    const ch = mosaicEngine.cellH;
+    const chars = activeCharset();
+    const cutoff = state.blackCutoff + (state.darkBoost ? 28 : 0);
+    const lut = mosaicEngine.toneLut;
 
-    // Hardware-accelerated downsample of Stage 1 animated buffer
-    sampleCtx.drawImage(stageCanvas, 0, 0, cols, rows);
-    const pixels = sampleCtx.getImageData(0, 0, cols, rows).data;
+    const scatterActive = stepParticles(dt);
+    updateHoverPointer(dt, dr);
 
-    // Pure black background
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 0, state.viewW, state.viewH);
+    // ------------------------------------------------------------------
+    // 1. Update basePixels (full rebuild OR just the 2 eye dirty rects!)
+    // ------------------------------------------------------------------
+    const needFull = mosaicEngine.fullDirty || toneChanged || !mosaicEngine.samplePixels;
+    const needEyesOnly = !needFull && (stageUpdated || mosaicEngine.lastStageVersion !== state.stageVersion);
+    let dirtyBasePixelRect = null;
+    let cellsDrawn = 0;
 
-    // Build tone-mapping lookup table (Brightness, Contrast, Gamma, Dark Boost)
-    // ASCII glyphs cover less pixel area than solid dots, so gently lift shadows/midtones
-    // (avoiding crushing amber irises & warm peach skin into black or clipped red!)
-    const bright = state.brightness * (isDots ? 1.0 : 1.18) * (state.darkBoost ? 1.08 : 1.0);
-    const contrast = isDots
-      ? state.contrast * (state.darkBoost ? 1.32 : 1.0)
-      : (0.88 + (state.contrast - 1.0) * 0.65) * (state.darkBoost ? 1.18 : 1.0);
-    const invGamma = 1 / Math.max(0.2, state.gamma * (isDots ? 1.0 : 1.12));
-    const cutoff = (isDots ? state.blackCutoff : Math.max(0, state.blackCutoff - 6)) + (state.darkBoost ? 16 : 0);
-
-    const lut = new Uint8Array(256);
-    for (let v = 0; v < 256; v++) {
-      let c = v / 255;
-      c = Math.pow(clamp(c * bright, 0, 1), invGamma);
-      c = clamp((c - 0.5) * contrast + 0.5, 0, 1);
-      lut[v] = Math.round(c * 255);
+    if (needFull) {
+      // Hardware-accelerated downsample of Stage 1 -> tiny (cols x rows) canvas
+      sampleCtx.drawImage(stageCanvas, 0, 0, cols, rows);
+      mosaicEngine.samplePixels = sampleCtx.getImageData(0, 0, cols, rows).data;
+      cellsDrawn += paintBaseCellRegion(0, 0, cols - 1, rows - 1, isDots, chars, cutoff, lut, mosaicEngine.basePixels);
+      mosaicEngine.displayPixels.set(mosaicEngine.basePixels);
+      mosaicEngine.fullDirty = false;
+      mosaicEngine.lastStageVersion = state.stageVersion;
+      dirtyBasePixelRect = [0, 0, bufW, bufH];
+      state.lastCacheStatus = 'FULL';
+    } else if (needEyesOnly) {
+      sampleCtx.drawImage(stageCanvas, 0, 0, cols, rows);
+      mosaicEngine.samplePixels = sampleCtx.getImageData(0, 0, cols, rows).data;
+      let uPx0 = bufW, uPy0 = bufH, uPx1 = 0, uPy1 = 0;
+      for (const [c0, r0, c1, r1] of mosaicEngine.eyeRects) {
+        cellsDrawn += paintBaseCellRegion(c0, r0, c1, r1, isDots, chars, cutoff, lut, mosaicEngine.basePixels);
+        const px0 = mosaicEngine.cellX[c0];
+        const py0 = mosaicEngine.cellY[r0];
+        const px1 = c1 + 1 < cols ? mosaicEngine.cellX[c1 + 1] : bufW;
+        const py1 = r1 + 1 < rows ? mosaicEngine.cellY[r1 + 1] : bufH;
+        copyBufRect(mosaicEngine.displayPixels, mosaicEngine.basePixels, bufW, px0, py0, px1 - px0, py1 - py0);
+        if (px0 < uPx0) uPx0 = px0;
+        if (py0 < uPy0) uPy0 = py0;
+        if (px1 > uPx1) uPx1 = px1;
+        if (py1 > uPy1) uPy1 = py1;
+      }
+      mosaicEngine.lastStageVersion = state.stageVersion;
+      if (uPx1 > uPx0 && uPy1 > uPy0) {
+        dirtyBasePixelRect = [uPx0, uPy0, uPx1 - uPx0, uPy1 - uPy0];
+      }
+      state.lastCacheStatus = 'EYES';
+    } else {
+      state.lastCacheStatus = 'HIT';
     }
 
-    const chars = activeCharset();
-    const charLen = chars.length;
-    const isClassicRamp = state.charsetPreset === ' .:-=+*#%@';
-    let lastColor = '';
-
-    if (isDots) {
-      const dotSize = Math.max(1.6, Math.min(cellW, cellH) * 0.78);
-      const half = dotSize * 0.5;
-      const useSquares = dotSize < 4.2;
+    // ------------------------------------------------------------------
+    // 2. Transient scatter-and-assemble reveal (Replay [R]) using Uint32Array!
+    // ------------------------------------------------------------------
+    if (scatterActive || particleSys.scattering) {
+      mosaicEngine.displayPixels.fill(0xff000000);
+      const pixels = mosaicEngine.samplePixels;
+      const glyphs = mosaicEngine.glyphs;
+      const dotMasks = mosaicEngine.dotMasks;
+      const dotMaxIdx = dotMasks.length - 1;
+      const charLen = chars.length;
+      const isClassicRamp = state.charsetPreset === ' .:-=+*#%@';
+      const { px, py } = particleSys;
       for (let r = 0; r < rows; r++) {
         for (let c = 0; c < cols; c++) {
           const i = r * cols + c;
           const p = i * 4;
-          const cr = lut[pixels[p]];
-          const cg = lut[pixels[p + 1]];
-          const cb = lut[pixels[p + 2]];
-          const lum = 0.299 * cr + 0.587 * cg + 0.114 * cb;
-          if (lum < cutoff) continue;
-
-          const col = fastRgbString(cr, cg, cb);
-          if (col !== lastColor) {
-            ctx.fillStyle = col;
-            lastColor = col;
-          }
-          const x = px[i];
-          const y = py[i];
-          if (useSquares) {
-            ctx.fillRect(x - half, y - half, dotSize, dotSize);
+          if (!mapCellColor(pixels[p], pixels[p + 1], pixels[p + 2], cutoff, lut, 1.0, tmpRgb)) continue;
+          const cr = tmpRgb[0], cg = tmpRgb[1], cb = tmpRgb[2];
+          let mask;
+          if (isDots) {
+            const lum = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
+            mask = dotMasks[clamp(Math.round((lum / 255) * dotMaxIdx), 0, dotMaxIdx)];
           } else {
-            const rad = half * (0.48 + 0.54 * (lum / 255));
-            ctx.beginPath();
-            ctx.arc(x, y, rad, 0, Math.PI * 2);
-            ctx.fill();
+            const lum = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
+            const ci = isClassicRamp
+              ? clamp(Math.floor((lum / 255) * (charLen - 1)), 0, charLen - 1)
+              : (r * 3 + c + (lum > 185 ? 1 : 0)) % charLen;
+            if (chars[ci] === ' ') continue;
+            mask = glyphs[ci];
           }
+          blitMaskMax(mosaicEngine.displayPixels, bufW, bufH, Math.round(px[i]), Math.round(py[i]), mask, cw, ch, cr, cg, cb);
+          cellsDrawn++;
         }
       }
+      gridCacheCtx.putImageData(mosaicEngine.gridImageData, 0, 0);
+      state.lastCacheStatus = 'SCATTER';
+      state.lastCellsDrawn = cellsDrawn;
+
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, state.viewW, state.viewH);
+      ctx.drawImage(gridCacheCanvas, dr.x, dr.y, dr.w, dr.h);
       return;
     }
 
-    // Colored ASCII Matrix rendering
-    const fontPx = Math.max(6, Math.round(Math.min(cellW, cellH) * 1.36));
-    ctx.font = `900 ${fontPx}px "Cascadia Mono", "Consolas", "SF Mono", "Courier New", monospace`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
+    // ------------------------------------------------------------------
+    // 3. Localized Cursor Hover Effects (only inside dirty bounding box!)
+    // ------------------------------------------------------------------
+    const h = state.hover;
+    const effect = state.hoverEffect;
+    const dpr = state.asciiDpr;
+    const hx = h.curX * dpr;
+    const hy = h.curY * dpr;
+    const radPx = state.hoverRadius * dpr;
+    const strength = state.hoverStrength;
+    const hoverActive = (effect !== 'off' && strength > 0.01 && h.intensity > 0.005);
 
-    for (let r = 0; r < rows; r++) {
-      for (let c = 0; c < cols; c++) {
-        const i = r * cols + c;
-        const p = i * 4;
-        const cr = lut[pixels[p]];
-        const cg = lut[pixels[p + 1]];
-        const cb = lut[pixels[p + 2]];
-        const lum = 0.299 * cr + 0.587 * cg + 0.114 * cb;
-        if (lum < cutoff) continue;
+    let hoverDirtyUpload = null;
+    if (hoverActive || mosaicEngine.hoverWasActive) {
+      const avgCw = bufW / cols;
+      const avgCh = bufH / rows;
+      const maxDispPad = Math.ceil(28 * dpr * strength + Math.max(cw, ch) * 2);
 
-        let ch;
-        if (isClassicRamp) {
-          const ci = clamp(Math.floor((lum / 255) * (charLen - 1)), 0, charLen - 1);
-          ch = chars[ci];
-          if (ch === ' ') continue;
+      let curBox = null;
+      if (hoverActive) {
+        const c0 = clamp(Math.floor((hx - radPx - maxDispPad) / avgCw), 0, cols - 1);
+        const c1 = clamp(Math.ceil((hx + radPx + maxDispPad) / avgCw), 0, cols - 1);
+        const r0 = clamp(Math.floor((hy - radPx - maxDispPad) / avgCh), 0, rows - 1);
+        const r1 = clamp(Math.ceil((hy + radPx + maxDispPad) / avgCh), 0, rows - 1);
+        curBox = [c0, r0, c1, r1];
+      }
+
+      let u0 = cols, u1 = -1, v0 = rows, v1 = -1;
+      for (const box of [mosaicEngine.prevHoverRect, curBox]) {
+        if (!box) continue;
+        if (box[0] < u0) u0 = box[0];
+        if (box[1] < v0) v0 = box[1];
+        if (box[2] > u1) u1 = box[2];
+        if (box[3] > v1) v1 = box[3];
+      }
+
+      if (u1 >= u0 && v1 >= v0) {
+        const clampedDt = Math.min(dt, 0.033);
+        const k = 42.0;
+        const damp = Math.exp(-clampedDt * 11.5);
+        const { dispX, dispY, dispVx, dispVy, glowAmt } = particleSys;
+        const radSq = radPx * radPx;
+        const cellX = mosaicEngine.cellX;
+        const cellY = mosaicEngine.cellY;
+        let maxDispErr = 0;
+
+        for (let r = v0; r <= v1; r++) {
+          const homeY = cellY[r] + ch * 0.5;
+          const rowBase = r * cols;
+          for (let c = u0; c <= u1; c++) {
+            const i = rowBase + c;
+            const homeX = cellX[c] + cw * 0.5;
+            let tx = 0;
+            let ty = 0;
+            let tGlow = 0;
+
+            if (hoverActive) {
+              const dx = homeX - hx;
+              const dy = homeY - hy;
+              const dSq = dx * dx + dy * dy;
+              if (dSq < radSq) {
+                const dist = Math.sqrt(dSq);
+                const t = 1 - dist / radPx;
+                const falloff = t * t * (3 - 2 * t) * h.intensity;
+                const invD = dist > 0.5 ? 1 / dist : 0;
+                const nx = dx * invD;
+                const ny = dy * invD;
+
+                if (effect === 'ripple') {
+                  const wave = 0.65 + 0.35 * Math.sin((dist / Math.max(1, radPx)) * Math.PI * 2.4 - nowSec * 5.2);
+                  const mag = 22 * dpr * strength * falloff * wave;
+                  tx = nx * mag;
+                  ty = ny * mag;
+                  tGlow = falloff * (0.36 + 0.22 * wave);
+                } else if (effect === 'magnet') {
+                  const pull = Math.min(dist * 0.48, 22 * dpr * strength) * falloff;
+                  tx = -nx * pull;
+                  ty = -ny * pull;
+                  tGlow = falloff * 0.42;
+                } else if (effect === 'glow') {
+                  tGlow = falloff * 0.72;
+                } else if (effect === 'swirl') {
+                  const twist = 20 * dpr * strength * falloff;
+                  const pull = 5 * dpr * strength * falloff;
+                  tx = (-ny * twist) - nx * pull;
+                  ty = (nx * twist) - ny * pull;
+                  tGlow = falloff * 0.44;
+                }
+              }
+            }
+
+            const vxNew = (dispVx[i] + (tx - dispX[i]) * k * clampedDt) * damp;
+            const vyNew = (dispVy[i] + (ty - dispY[i]) * k * clampedDt) * damp;
+            dispVx[i] = vxNew;
+            dispVy[i] = vyNew;
+            dispX[i] += vxNew * clampedDt;
+            dispY[i] += vyNew * clampedDt;
+            glowAmt[i] = lerp(glowAmt[i], tGlow, 1 - Math.exp(-clampedDt * 12));
+
+            const err = Math.abs(dispX[i]) + Math.abs(dispY[i]) + Math.abs(glowAmt[i]) * 8 +
+                        (Math.abs(vxNew) + Math.abs(vyNew)) * 0.04;
+            if (err > maxDispErr) maxDispErr = err;
+          }
+        }
+
+        const px0 = clamp(cellX[u0] - Math.ceil(cw), 0, bufW);
+        const py0 = clamp(cellY[v0] - Math.ceil(ch), 0, bufH);
+        const px1 = clamp((u1 + 1 < cols ? cellX[u1 + 1] : bufW) + Math.ceil(cw), 0, bufW);
+        const py1 = clamp((v1 + 1 < rows ? cellY[v1 + 1] : bufH) + Math.ceil(ch), 0, bufH);
+
+        if (maxDispErr < 0.14 && !hoverActive) {
+          for (let r = v0; r <= v1; r++) {
+            const rowBase = r * cols;
+            for (let c = u0; c <= u1; c++) {
+              const i = rowBase + c;
+              dispX[i] = 0; dispY[i] = 0; dispVx[i] = 0; dispVy[i] = 0; glowAmt[i] = 0;
+            }
+          }
+          copyBufRect(mosaicEngine.displayPixels, mosaicEngine.basePixels, bufW, px0, py0, px1 - px0, py1 - py0);
+          mosaicEngine.prevHoverRect = null;
+          mosaicEngine.hoverWasActive = false;
+          hoverDirtyUpload = [px0, py0, px1 - px0, py1 - py0];
         } else {
-          // Rock-steady grid indexing for "017?" matrix / custom repeating text
-          ch = chars[(r * 3 + c + (lum > 185 ? 1 : 0)) % charLen];
-          if (ch === ' ') continue;
-        }
+          clearBufRect(mosaicEngine.displayPixels, bufW, px0, py0, px1 - px0, py1 - py0);
+          const pixels = mosaicEngine.samplePixels;
+          const glyphs = mosaicEngine.glyphs;
+          const dotMasks = mosaicEngine.dotMasks;
+          const dotMaxIdx = dotMasks.length - 1;
+          const charLen = chars.length;
+          const isClassicRamp = state.charsetPreset === ' .:-=+*#%@';
 
-        const col = fastRgbString(cr, cg, cb);
-        if (col !== lastColor) {
-          ctx.fillStyle = col;
-          lastColor = col;
+          const bc0 = clamp(u0 - 1, 0, cols - 1);
+          const bc1 = clamp(u1 + 1, 0, cols - 1);
+          const br0 = clamp(v0 - 1, 0, rows - 1);
+          const br1 = clamp(v1 + 1, 0, rows - 1);
+
+          for (let r = br0; r <= br1; r++) {
+            const homeY = cellY[r];
+            const rowBase = r * cols;
+            for (let c = bc0; c <= bc1; c++) {
+              const i = rowBase + c;
+              const p = i * 4;
+              // Chroma-preserving hover radiance lift (exact hue locked!)
+              const gain = 1.0 + glowAmt[i] * 0.44 * strength;
+              if (!mapCellColor(pixels[p], pixels[p + 1], pixels[p + 2], cutoff, lut, gain, tmpRgb)) continue;
+              const cr = tmpRgb[0], cg = tmpRgb[1], cb = tmpRgb[2];
+
+              let mask;
+              if (isDots) {
+                const lum = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
+                mask = dotMasks[clamp(Math.round((lum / 255) * dotMaxIdx), 0, dotMaxIdx)];
+              } else {
+                const lum = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
+                const ci = isClassicRamp
+                  ? clamp(Math.floor((lum / 255) * (charLen - 1)), 0, charLen - 1)
+                  : (r * 3 + c + (lum > 185 ? 1 : 0)) % charLen;
+                if (chars[ci] === ' ') continue;
+                mask = glyphs[ci];
+              }
+              const dxPos = Math.round(cellX[c] + dispX[i]);
+              const dyPos = Math.round(homeY + dispY[i]);
+              blitMaskMax(mosaicEngine.displayPixels, bufW, bufH, dxPos, dyPos, mask, cw, ch, cr, cg, cb);
+              cellsDrawn++;
+            }
+          }
+          mosaicEngine.prevHoverRect = [u0, v0, u1, v1];
+          mosaicEngine.hoverWasActive = true;
+          hoverDirtyUpload = [px0, py0, px1 - px0, py1 - py0];
+          state.lastCacheStatus = needFull ? 'FULL+HVR' : 'HOVER';
         }
-        ctx.fillText(ch, px[i], py[i]);
       }
     }
+
+    // ------------------------------------------------------------------
+    // 4. Upload ONLY changed dirty patch to gridCacheCanvas, then 1 drawImage()!
+    // ------------------------------------------------------------------
+    if (dirtyBasePixelRect && dirtyBasePixelRect[2] === bufW && dirtyBasePixelRect[3] === bufH) {
+      gridCacheCtx.putImageData(mosaicEngine.gridImageData, 0, 0);
+    } else {
+      if (dirtyBasePixelRect) {
+        const [x, y, w, hRect] = dirtyBasePixelRect;
+        gridCacheCtx.putImageData(mosaicEngine.gridImageData, 0, 0, x, y, w, hRect);
+      }
+      if (hoverDirtyUpload) {
+        const [x, y, w, hRect] = hoverDirtyUpload;
+        gridCacheCtx.putImageData(mosaicEngine.gridImageData, 0, 0, x, y, w, hRect);
+      }
+    }
+
+    state.lastCellsDrawn = cellsDrawn;
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, state.viewW, state.viewH);
+    ctx.drawImage(gridCacheCanvas, dr.x, dr.y, dr.w, dr.h);
+  }
+
+  /* =========================================================================
+   * Subtle Localized Radiance / Ripple Hover Effect in Full Color Mode
+   * (No harsh white spotlight blob, zero hue distortion!)
+   * ========================================================================= */
+  function drawFullColorHover(ctx, dr, dt, nowSec) {
+    updateHoverPointer(dt, dr);
+    const h = state.hover;
+    const effect = state.hoverEffect;
+    if (effect === 'off' || state.calibrating || h.intensity < 0.01 || state.hoverStrength < 0.01) return;
+
+    const sx = dr.x + h.curX;
+    const sy = dr.y + h.curY;
+    const r = state.hoverRadius;
+    const str = clamp(state.hoverStrength, 0, 1.5);
+    const inten = h.intensity;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(dr.x, dr.y, dr.w, dr.h);
+    ctx.clip();
+
+    // Soft chroma-faithful localized radiance via soft-light (never washes to white!)
+    const glowAlpha = (effect === 'glow' ? 0.28 : 0.17) * str * inten;
+    const radGrad = ctx.createRadialGradient(sx, sy, 0, sx, sy, r);
+    radGrad.addColorStop(0, `rgba(255, 248, 238, ${Math.min(0.36, glowAlpha)})`);
+    radGrad.addColorStop(0.55, `rgba(255, 244, 232, ${Math.min(0.2, glowAlpha * 0.48)})`);
+    radGrad.addColorStop(1, 'rgba(255, 244, 232, 0)');
+    ctx.globalCompositeOperation = 'soft-light';
+    ctx.fillStyle = radGrad;
+    ctx.beginPath();
+    ctx.arc(sx, sy, r, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Subtle localized ripple / lens distortion without altering original hues
+    if (effect === 'ripple' || effect === 'magnet' || effect === 'swirl') {
+      ctx.globalCompositeOperation = 'source-over';
+      const scaleX = state.natW / Math.max(1, dr.w);
+      const scaleY = state.natH / Math.max(1, dr.h);
+      const srcX = (sx - dr.x) * scaleX;
+      const srcY = (sy - dr.y) * scaleY;
+      const srcR = r * 0.65 * Math.min(scaleX, scaleY);
+
+      if (effect === 'magnet' || effect === 'swirl') {
+        const half = Math.ceil(r * 0.72);
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(sx, sy, half, 0, Math.PI * 2);
+        ctx.clip();
+        ctx.globalAlpha = 0.22 * str * inten;
+        ctx.translate(sx, sy);
+        if (effect === 'swirl') ctx.rotate(Math.sin(nowSec * 1.6) * 0.045 * str);
+        else ctx.scale(1.035 * Math.min(1.05, 1 + 0.015 * str), 1.035 * Math.min(1.05, 1 + 0.015 * str));
+        ctx.drawImage(
+          stageCanvas,
+          srcX - srcR, srcY - srcR, srcR * 2, srcR * 2,
+          -half, -half, half * 2, half * 2
+        );
+        ctx.restore();
+      } else {
+        // Gentle expanding concentric water-ripple highlight rings
+        const ringAlpha = 0.14 * str * inten;
+        for (let k = 0; k < 2; k++) {
+          const ph = ((nowSec * 0.55 + k * 0.5) % 1);
+          const rr = r * (0.22 + ph * 0.78);
+          const fade = Math.sin(ph * Math.PI) * ringAlpha;
+          ctx.strokeStyle = `rgba(255, 244, 224, ${fade})`;
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          ctx.arc(sx, sy, rr, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+    }
+
+    ctx.restore();
   }
 
   /* =========================================================================
@@ -1960,39 +2965,43 @@
 
       const [r, g, b] = eye.skin.rgb;
       const [sr, sg, sb2] = eye.scleraRgb;
+      const chipW = 148;
+      const chipX = Math.min(bx, state.viewW - chipW - 16);
       const chipY = by - 26;
       ctx.fillStyle = 'rgba(12, 8, 12, 0.85)';
-      ctx.fillRect(bx, chipY, 152, 22);
+      ctx.fillRect(chipX, chipY, chipW, 22);
       ctx.fillStyle = `rgb(${r},${g},${b})`;
-      ctx.fillRect(bx + 3, chipY + 3, 16, 16);
+      ctx.fillRect(chipX + 3, chipY + 3, 16, 16);
       ctx.fillStyle = `rgb(${sr},${sg},${sb2})`;
-      ctx.fillRect(bx + 21, chipY + 3, 10, 16);
+      ctx.fillRect(chipX + 21, chipY + 3, 10, 16);
       ctx.fillStyle = '#f9efe6';
       ctx.font = '11px "Cascadia Mono", Consolas, monospace';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(`rgb(${r},${g},${b})`, bx + 36, chipY + 11.5);
+      ctx.fillText(`rgb(${r},${g},${b})`, chipX + 36, chipY + 11.5);
       ctx.restore();
     }
 
     // Telemetry pill top-right
-    const bL = Math.round((state.blink.forcedAmount !== null ? state.blink.forcedAmount : state.blink.leftAmount) * 100);
-    const bR = Math.round((state.blink.forcedAmount !== null ? state.blink.forcedAmount : state.blink.rightAmount) * 100);
+    const bL = state.blinkEnabled ? Math.round((state.blink.forcedAmount !== null ? state.blink.forcedAmount : state.blink.leftAmount) * 100) : 0;
+    const bR = state.blinkEnabled ? Math.round((state.blink.forcedAmount !== null ? state.blink.forcedAmount : state.blink.rightAmount) * 100) : 0;
     const lines = [
-      `FPS: ${state.fps.toFixed(0)}   Style: ${state.style}`,
-      `Blink  L: ${String(bL).padStart(3)}%   R: ${String(bR).padStart(3)}%`,
-      `Gaze   x: ${state.gaze.curX.toFixed(2)}  y: ${state.gaze.curY.toFixed(2)}`,
-      `Image  ${state.natW}×${state.natH}   Mask: ${state.hasProtectMaskPixels ? 'ON' : 'empty'}`
+      `FPS: ${state.fps.toFixed(0)}   JS: ${state.frameTimeAvg.toFixed(1)}ms   ${state.style}`,
+      `Blink: ${state.blinkEnabled ? 'ON ' : 'OFF'} L:${String(bL).padStart(3)}% R:${String(bR).padStart(3)}%`,
+      `Gaze:  ${state.gazeEnabled ? 'ON ' : 'OFF'} x:${state.gaze.curX.toFixed(2)} y:${state.gaze.curY.toFixed(2)}`,
+      `Hover: ${state.hoverEffect.padEnd(6)} Cache: ${state.lastCacheStatus}`,
+      `Image: ${state.natW}×${state.natH}  Mask: ${state.hasProtectMaskPixels ? 'ON' : 'empty'}`
     ];
     if (state.style !== 'color') {
-      lines.push(`Grid   ${particleSys.cols}×${particleSys.rows} (${particleSys.count})`);
+      lines.push(`Grid:  ${particleSys.cols}×${particleSys.rows}  Drawn: ${state.lastCellsDrawn}`);
+      lines.push(`Fill:  ${Math.round(mosaicEngine.avgCoverage * 100)}% cov  DPR: ${state.asciiDpr.toFixed(2)}`);
     }
     const padX = 12;
     const lineH = 16;
-    const boxW = 248;
+    const boxW = 278;
     const boxH = lines.length * lineH + 14;
     const bx = state.viewW - boxW - 14;
-    const by = 14;
+    const by = hintBar && !hintBar.hidden ? 62 : 14;
     ctx.save();
     ctx.fillStyle = 'rgba(10, 7, 10, 0.84)';
     ctx.strokeStyle = 'rgba(240, 188, 116, 0.45)';
@@ -2248,6 +3257,7 @@
         break;
     }
     rebuildAllEyeCaches();
+    mosaicEngine.eyeRects = computeEyeCellRects();
     scheduleSaveCalibration();
   });
 
@@ -2263,16 +3273,20 @@
     state.viewW = window.innerWidth;
     state.viewH = window.innerHeight;
     state.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    // Cap DPR cleanly at 1.5 for ASCII/Dots rendering to stay razor-sharp and ultra fast
+    state.asciiDpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const activeDpr = state.style === 'color' ? state.dpr : state.asciiDpr;
 
-    displayCanvas.width = Math.round(state.viewW * state.dpr);
-    displayCanvas.height = Math.round(state.viewH * state.dpr);
-    displayCtx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
+    displayCanvas.width = Math.round(state.viewW * activeDpr);
+    displayCanvas.height = Math.round(state.viewH * activeDpr);
+    displayCtx.setTransform(activeDpr, 0, 0, activeDpr, 0, 0);
 
     overlayCanvas.width = Math.round(state.viewW * state.dpr);
     overlayCanvas.height = Math.round(state.viewH * state.dpr);
     overlayCtx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
 
     updateDrawRect();
+    mosaicEngine.fullDirty = true;
   }
 
   function updateDrawRect() {
@@ -2296,11 +3310,37 @@
   window.addEventListener('resize', resizeDisplay);
 
   /* =========================================================================
-   * Main Animation Loop
+   * Main Animation Loop (strictly ONE loop at a time; pauses when hidden)
    * ========================================================================= */
   let lastTime = performance.now();
+  let rafId = 0;
+
+  function stopLoop() {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+  }
+
+  function ensureLoopRunning() {
+    if (document.hidden || rafId) return;
+    lastTime = performance.now();
+    rafId = requestAnimationFrame(frame);
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopLoop();
+    } else {
+      ensureLoopRunning();
+    }
+  });
 
   function frame(nowMs) {
+    rafId = 0;
+    if (document.hidden) return;
+
+    const frameStart = performance.now();
     const dt = Math.min(0.05, Math.max(0.001, (nowMs - lastTime) * 0.001));
     lastTime = nowMs;
     const nowSec = nowMs * 0.001;
@@ -2308,7 +3348,7 @@
     // Smooth FPS readout
     state.fpsAccum += dt;
     state.fpsFrames++;
-    if (state.fpsAccum >= 0.45) {
+    if (state.fpsAccum >= 0.40) {
       state.fps = state.fpsFrames / state.fpsAccum;
       state.fpsAccum = 0;
       state.fpsFrames = 0;
@@ -2316,7 +3356,7 @@
 
     if (state.imageLoaded) {
       updateBlinkAndGaze(dt, nowSec);
-      renderStage1();
+      const stageUpdated = renderStage1();
 
       const dr = state.drawRect;
       if (state.style === 'color') {
@@ -2324,17 +3364,23 @@
         displayCtx.fillRect(0, 0, state.viewW, state.viewH);
         displayCtx.drawImage(stageCanvas, dr.x, dr.y, dr.w, dr.h);
         if (!state.calibrating) {
+          drawFullColorHover(displayCtx, dr, dt, nowSec);
           drawPetals(displayCtx, dr, dt, nowSec);
           drawSparkles(displayCtx, dr, nowSec);
         }
+        state.lastCacheStatus = 'COLOR';
       } else {
-        renderMosaic(displayCtx, dr, dt, state.style === 'dots');
+        renderMosaic(displayCtx, dr, dt, nowSec, state.style === 'dots', stageUpdated);
       }
 
       drawOverlay();
     }
 
-    requestAnimationFrame(frame);
+    const renderMs = performance.now() - frameStart;
+    state.frameTimeMs = renderMs;
+    state.frameTimeAvg = state.frameTimeAvg * 0.90 + renderMs * 0.10;
+
+    rafId = requestAnimationFrame(frame);
   }
 
   /* =========================================================================
@@ -2418,7 +3464,8 @@
     }
   }
 
-  function loadImageFromElement(img, name, isDefault) {
+  function loadImageFromElement(img, name, isDefault, isNewUserUpload = false) {
+    state.imageLoadToken++;
     state.natW = img.naturalWidth;
     state.natH = img.naturalHeight;
     state.imageName = name;
@@ -2434,7 +3481,7 @@
       // Canvas tainted (e.g. file:// without data-URI fallback)
       if (isDefault && window.DEFAULT_IMAGE_DATA_URL && img.src !== window.DEFAULT_IMAGE_DATA_URL) {
         const fb = new Image();
-        fb.onload = () => loadImageFromElement(fb, DEFAULT_IMAGE_NAME, true);
+        fb.onload = () => loadImageFromElement(fb, DEFAULT_IMAGE_NAME, true, false);
         fb.src = window.DEFAULT_IMAGE_DATA_URL;
         return false;
       }
@@ -2452,18 +3499,20 @@
     const loadedSaved = tryLoadSavedCalibration();
 
     state.imageLoaded = true;
+    state.stageDirty = true;
     calImageInfo.textContent = `${name} · ${state.natW} × ${state.natH} px`;
     updateDrawRect();
     rebuildAllEyeCaches();
     particleSys.key = '';
+    mosaicEngine.fullDirty = true;
 
     // Run scatter-and-assemble animation on open/refresh (or manual blink in Full Color)
     if (state.pendingIntroScatter) {
       state.pendingIntroScatter = false;
       if (state.style !== 'color') {
         triggerParticleScatter();
-      } else {
-        setTimeout(() => { if (!state.calibrating) triggerManualBlink(1.0); }, 280);
+      } else if (state.blinkEnabled) {
+        setTimeout(() => { if (!state.calibrating && state.blinkEnabled) triggerManualBlink(1.0); }, 280);
       }
     }
 
@@ -2473,6 +3522,10 @@
       calSaveStatus.textContent = 'Default alignment + crown mask active';
     } else {
       calSaveStatus.textContent = 'Custom image — align eyes in Calibrate [C]';
+      // Auto-Detect ONLY when a NEW uncalibrated custom image is loaded!
+      if (isNewUserUpload) {
+        runAutoDetectEyes({ manual: false });
+      }
     }
     return true;
   }
@@ -2514,7 +3567,7 @@
     const img = new Image();
     img.onload = async () => {
       const isDefault = name === DEFAULT_IMAGE_NAME && img.naturalWidth === 720 && img.naturalHeight === 404;
-      loadImageFromElement(img, name, isDefault);
+      loadImageFromElement(img, name, isDefault, persistToDb && !isDefault);
       if (persistToDb) {
         if (isDefault) {
           await deleteCustomImageBlob();
@@ -2676,6 +3729,7 @@
         customImageName: state.activeImageMode === 'custom' ? state.imageName : null,
         darkBoost: state.darkBoost,
         animateOnRefreshV2: state.animateOnRefresh,
+        blinkEnabled: state.blinkEnabled,
         blinkSpeed: state.blinkSpeed,
         blinkInterval: state.blinkInterval,
         gazeEnabled: state.gazeEnabled,
@@ -2685,16 +3739,64 @@
         sparkleAmount: state.sparkleAmount,
         asciiGap: state.asciiGap,
         glyphSize: state.glyphSize,
+        fillBoldness: state.fillBoldness,
         brightness: state.brightness,
         contrast: state.contrast,
         gamma: state.gamma,
         blackCutoff: state.blackCutoff,
         charsetPreset: state.charsetPreset,
         customCharset: state.customCharset,
+        hoverEffect: state.hoverEffect,
+        hoverRadius: state.hoverRadius,
+        hoverStrength: state.hoverStrength,
         hintDismissed: hintBar.hidden
       };
       localStorage.setItem(PREFS_KEY, JSON.stringify(payload));
     } catch (_) {}
+  }
+
+  function syncBlinkUi() {
+    const on = state.blinkEnabled;
+    if (blinkToggleBtn) blinkToggleBtn.classList.toggle('active', on);
+    if (blinkToggleLabel) blinkToggleLabel.textContent = on ? 'Blink: ON' : 'Blink: OFF';
+    if (blinkEnabledInput) blinkEnabledInput.checked = on;
+    if (blinkEnabledLabel) blinkEnabledLabel.textContent = on ? 'Blink: ON' : 'Blink: OFF';
+  }
+
+  function syncGazeUi() {
+    const on = state.gazeEnabled;
+    if (gazeToggleBtn) gazeToggleBtn.classList.toggle('active', on);
+    if (gazeToggleLabel) gazeToggleLabel.textContent = on ? 'Gaze: ON' : 'Gaze: OFF';
+    if (gazeEnabledInput) gazeEnabledInput.checked = on;
+    if (gazeEnabledLabel) gazeEnabledLabel.textContent = on ? 'Gaze: ON' : 'Gaze: OFF';
+  }
+
+  function setBlinkEnabled(on, persist = true, notify = false) {
+    state.blinkEnabled = Boolean(on);
+    if (!state.blinkEnabled) {
+      state.blink.active = false;
+      state.blink.forcedAmount = null;
+      state.blink.leftAmount = 0;
+      state.blink.rightAmount = 0;
+    }
+    state.stageDirty = true;
+    syncBlinkUi();
+    if (persist) savePrefs();
+    if (notify) showToast(state.blinkEnabled ? 'Blink: ON' : 'Blink: OFF');
+  }
+
+  function setGazeEnabled(on, persist = true, notify = false) {
+    state.gazeEnabled = Boolean(on);
+    if (!state.gazeEnabled) {
+      state.gaze.curX = 0;
+      state.gaze.curY = 0;
+      state.gaze.targetX = 0;
+      state.gaze.targetY = 0;
+    }
+    state.stageDirty = true;
+    syncGazeUi();
+    if (persist) savePrefs();
+    if (notify) showToast(state.gazeEnabled ? 'Gaze: ON' : 'Gaze: OFF');
   }
 
   function loadAndApplyPrefs() {
@@ -2716,10 +3818,13 @@
         ['sparkleAmount', 'sparkleAmount', 0, 1.5, v => `${Math.round(v * 100)}%`, 100],
         ['asciiGap', 'asciiGap', 0.7, 1.8, v => v.toFixed(2), 1],
         ['glyphSize', 'glyphSize', 5, 18, v => `${Math.round(v)} px`, 1],
-        ['brightness', 'brightness', 0.5, 1.8, v => v.toFixed(2), 1],
-        ['contrast', 'contrast', 0.5, 2.4, v => v.toFixed(2), 1],
+        ['fillBoldness', 'fillBoldness', 0.6, 1.5, v => v.toFixed(2), 1],
+        ['brightness', 'brightness', 0.5, 2.0, v => v.toFixed(2), 1],
+        ['contrast', 'contrast', 0.5, 2.2, v => v.toFixed(2), 1],
         ['gamma', 'gamma', 0.5, 2.2, v => v.toFixed(2), 1],
-        ['blackCutoff', 'blackCutoff', 0, 120, v => `${Math.round(v)}`, 1]
+        ['blackCutoff', 'blackCutoff', 0, 120, v => `${Math.round(v)}`, 1],
+        ['hoverRadius', 'hoverRadius', 40, 280, v => `${Math.round(v)} px`, 1],
+        ['hoverStrength', 'hoverStrength', 0, 1.5, v => `${Math.round(v * 100)}%`, 100]
       ];
       for (const [key, id, lo, hi, fmt, mult] of numFields) {
         if (typeof saved[key] === 'number' && Number.isFinite(saved[key])) {
@@ -2737,10 +3842,15 @@
           state.imageName = saved.customImageName;
         }
       }
+      if (typeof saved.blinkEnabled === 'boolean') {
+        state.blinkEnabled = saved.blinkEnabled;
+      }
       if (typeof saved.gazeEnabled === 'boolean') {
         state.gazeEnabled = saved.gazeEnabled;
-        const gEl = document.getElementById('gazeEnabled');
-        if (gEl) gEl.checked = saved.gazeEnabled;
+      }
+      if (typeof saved.hoverEffect === 'string' && ['off', 'ripple', 'magnet', 'glow', 'swirl'].includes(saved.hoverEffect)) {
+        state.hoverEffect = saved.hoverEffect;
+        if (hoverEffectSelect) hoverEffectSelect.value = saved.hoverEffect;
       }
       if (typeof saved.animateOnRefreshV2 === 'boolean') {
         state.animateOnRefresh = saved.animateOnRefreshV2;
@@ -2772,6 +3882,9 @@
       }
     }
 
+    syncBlinkUi();
+    syncGazeUi();
+
     // URL hash takes precedence; default on first open is Numbers/ASCII ('ascii')
     const hashStyle = (window.location.hash || '').replace(/^#/, '').toLowerCase();
     const initialStyle = VALID_STYLES.includes(hashStyle)
@@ -2793,6 +3906,9 @@
     document.querySelectorAll('.tb-seg[data-style]').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.style === styleName);
     });
+    resizeDisplay();
+    mosaicEngine.fullDirty = true;
+    state.stageDirty = true;
     if (persist) {
       savePrefs();
       try {
@@ -2803,6 +3919,7 @@
       particleSys.key = '';
       triggerParticleScatter();
     }
+    ensureLoopRunning();
   }
 
   function setCalibrating(on) {
@@ -2818,10 +3935,12 @@
       state.blink.active = false;
       state.blink.leftAmount = 0;
       state.blink.rightAmount = 0;
+      state.stageDirty = true;
       if (state.style !== 'color') setStyle('color', false, false);
     } else if (state.styleBeforeCalibrate) {
       const prev = state.styleBeforeCalibrate;
       state.styleBeforeCalibrate = null;
+      state.stageDirty = true;
       if (prev !== state.style) setStyle(prev, false, false);
     }
   }
@@ -2866,6 +3985,8 @@
   });
 
   document.getElementById('replayBtn').addEventListener('click', replayAction);
+  if (blinkToggleBtn) blinkToggleBtn.addEventListener('click', () => setBlinkEnabled(!state.blinkEnabled, true, true));
+  if (gazeToggleBtn) gazeToggleBtn.addEventListener('click', () => setGazeEnabled(!state.gazeEnabled, true, true));
   document.getElementById('calibrateBtn').addEventListener('click', () => setCalibrating(!state.calibrating));
   document.getElementById('closeCalBtn').addEventListener('click', () => setCalibrating(false));
   document.getElementById('debugBtn').addEventListener('click', () => setDebug(!state.debug));
@@ -2913,8 +4034,11 @@
     showToast('Default crown & feather mask restored');
   });
 
+  if (autoDetectBtn) {
+    autoDetectBtn.addEventListener('click', () => runAutoDetectEyes({ manual: true }));
+  }
+
   document.getElementById('calTestBlinkBtn').addEventListener('click', () => {
-    // Temporarily run a blink even while calibrating so user can verify alignment directly
     triggerManualBlink(1.0);
   });
 
@@ -3000,15 +4124,28 @@
   bindSlider('sparkleAmount', 'sparkleAmount', v => `${Math.round(v * 100)}%`, v => Number(v) / 100);
   bindSlider('asciiGap', 'asciiGap', v => v.toFixed(2));
   bindSlider('glyphSize', 'glyphSize', v => `${Math.round(v)} px`);
+  bindSlider('fillBoldness', 'fillBoldness', v => v.toFixed(2));
   bindSlider('brightness', 'brightness', v => v.toFixed(2));
   bindSlider('contrast', 'contrast', v => v.toFixed(2));
   bindSlider('gamma', 'gamma', v => v.toFixed(2));
   bindSlider('blackCutoff', 'blackCutoff', v => `${Math.round(v)}`);
+  bindSlider('hoverRadius', 'hoverRadius', v => `${Math.round(v)} px`);
+  bindSlider('hoverStrength', 'hoverStrength', v => `${Math.round(v * 100)}%`, v => Number(v) / 100);
 
+  if (blinkEnabledInput) {
+    blinkEnabledInput.addEventListener('change', (ev) => {
+      setBlinkEnabled(ev.target.checked, true, false);
+    });
+  }
   document.getElementById('gazeEnabled').addEventListener('change', (ev) => {
-    state.gazeEnabled = ev.target.checked;
-    savePrefs();
+    setGazeEnabled(ev.target.checked, true, false);
   });
+  if (hoverEffectSelect) {
+    hoverEffectSelect.addEventListener('change', () => {
+      state.hoverEffect = hoverEffectSelect.value;
+      savePrefs();
+    });
+  }
   document.getElementById('animateOnRefresh').addEventListener('change', (ev) => {
     state.animateOnRefresh = ev.target.checked;
     savePrefs();
@@ -3021,21 +4158,39 @@
     state.charsetPreset = charsetPreset.value;
     customCharset.hidden = charsetPreset.value !== 'custom';
     if (charsetPreset.value !== 'custom') customCharset.value = charsetPreset.value;
+    mosaicEngine.fullDirty = true;
     savePrefs();
   });
   customCharset.addEventListener('input', () => {
-    state.customCharset = customCharset.value || '017?';
+    state.customCharset = customCharset.value || '017?89';
+    mosaicEngine.fullDirty = true;
     savePrefs();
   });
 
-  // Mouse cursor tracking for iris gaze
-  window.addEventListener('pointermove', (ev) => {
+  // Smooth mouse/trackpad/touch pointer tracking for iris gaze & hover effects
+  const onPointerMove = (ev) => {
     state.pointer.screenX = ev.clientX;
     state.pointer.screenY = ev.clientY;
     state.pointer.inside = true;
     state.pointer.lastMoveTime = performance.now() * 0.001;
-  });
+  };
+  window.addEventListener('pointermove', onPointerMove, { passive: true });
+  displayCanvas.addEventListener('pointerdown', (ev) => {
+    state.pointer.isDown = true;
+    onPointerMove(ev);
+  }, { passive: true });
+  window.addEventListener('pointerup', (ev) => {
+    state.pointer.isDown = false;
+    if (ev.pointerType === 'touch') state.pointer.inside = false;
+  }, { passive: true });
+  window.addEventListener('pointercancel', () => {
+    state.pointer.isDown = false;
+    state.pointer.inside = false;
+  }, { passive: true });
   window.addEventListener('pointerleave', () => {
+    state.pointer.inside = false;
+  }, { passive: true });
+  window.addEventListener('blur', () => {
     state.pointer.inside = false;
   });
 
@@ -3048,6 +4203,7 @@
     const key = ev.key.toLowerCase();
     if (key === 'c') setCalibrating(!state.calibrating);
     else if (key === 'd') setDebug(!state.debug);
+    else if (key === 'b') setBlinkEnabled(!state.blinkEnabled, true, true);
     else if (key === 'r') replayAction();
     else if (key === 's') { ev.preventDefault(); exportCleanPng(); }
     else if (key === 'h') setUiHidden(!state.uiHidden);
@@ -3076,6 +4232,17 @@
       style: state.style,
       darkBoost: state.darkBoost,
       animateOnRefresh: state.animateOnRefresh,
+      blinkEnabled: state.blinkEnabled,
+      gazeEnabled: state.gazeEnabled,
+      hoverEffect: state.hoverEffect,
+      hoverRadius: state.hoverRadius,
+      hoverStrength: state.hoverStrength,
+      fillBoldness: state.fillBoldness,
+      brightness: state.brightness,
+      contrast: state.contrast,
+      gamma: state.gamma,
+      blackCutoff: state.blackCutoff,
+      charsetPreset: state.charsetPreset,
       debug: state.debug,
       calibrating: state.calibrating,
       blinkL: state.blink.leftAmount,
@@ -3086,25 +4253,52 @@
       rightScleraRgb: state.eyeCache.right ? state.eyeCache.right.scleraRgb : null,
       hasProtectMask: state.hasProtectMaskPixels,
       scattering: particleSys.scattering,
-      fps: state.fps
+      cols: particleSys.cols,
+      rows: particleSys.rows,
+      cells: particleSys.count,
+      avgCoverage: mosaicEngine.avgCoverage,
+      cacheStatus: state.lastCacheStatus,
+      cellsDrawn: state.lastCellsDrawn,
+      fps: state.fps,
+      frameTimeMs: state.frameTimeMs,
+      frameTimeAvg: state.frameTimeAvg,
+      asciiDpr: state.asciiDpr,
+      calibrationEyes: clone(state.calibration.eyes)
     }),
     setForcedBlink: (val) => {
+      if (!state.blinkEnabled && val !== null) {
+        state.blink.forcedAmount = null;
+        return;
+      }
       state.blink.forcedAmount = val;
       if (val !== null) {
         state.blink.leftAmount = val;
         state.blink.rightAmount = val;
       }
+      state.stageDirty = true;
     },
+    setBlinkEnabled,
+    setGazeEnabled,
+    setHoverEffect: (eff) => {
+      if (['off', 'ripple', 'magnet', 'glow', 'swirl'].includes(eff)) {
+        state.hoverEffect = eff;
+        if (hoverEffectSelect) hoverEffectSelect.value = eff;
+        savePrefs();
+      }
+    },
+    autoDetectEyes: (manual = true) => runAutoDetectEyes({ manual }),
     setGazeOffset: (gx, gy) => {
       state.gaze.curX = gx;
       state.gaze.curY = gy;
       state.gaze.targetX = gx;
       state.gaze.targetY = gy;
       state.pointer.lastMoveTime = -999;
+      state.stageDirty = true;
     },
     setStyle,
     setDebug,
     setCalibrating,
+    setDarkBoost,
     exportCleanDataUrl: () => {
       if (state.style === 'color') {
         const c = document.createElement('canvas');
@@ -3130,5 +4324,5 @@
   resizeDisplay();
   loadAndApplyPrefs();
   bootInitialImage();
-  requestAnimationFrame(frame);
+  ensureLoopRunning();
 })();
