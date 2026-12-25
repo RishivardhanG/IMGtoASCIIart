@@ -15,43 +15,6 @@
   const IDB_STORE = 'images';
   const IDB_CUSTOM_KEY = 'active_custom_image';
 
-  // Exact MediaPipe 478-landmark indices (lazy-loaded on demand from CDN)
-  const MEDIAPIPE_BUNDLE_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs';
-  const MEDIAPIPE_WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm';
-  const MEDIAPIPE_MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
-  const MP_EYES = {
-    left: {
-      // Viewer's left eye (subject's right eye)
-      outer: 33,
-      inner: 133,
-      upper: 159,
-      lower: 145,
-      contour: [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246],
-      upperCurve: [161, 159, 157],
-      lowerCurve: [153, 145, 144],
-      irisCenter: 468,
-      irisRing: [469, 470, 471, 472],
-      // Subject's right eyebrow lower boundary (above viewer's left eye)
-      browLower: [53, 52, 65],
-      browAll: [46, 53, 52, 65, 55]
-    },
-    right: {
-      // Viewer's right eye (subject's left eye)
-      inner: 362,
-      outer: 263,
-      upper: 386,
-      lower: 374,
-      contour: [362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398],
-      upperCurve: [388, 386, 384],
-      lowerCurve: [380, 374, 373],
-      irisCenter: 473,
-      irisRing: [474, 475, 476, 477],
-      // Subject's left eyebrow lower boundary (above viewer's right eye)
-      browLower: [295, 282, 283],
-      browAll: [285, 295, 282, 283, 276]
-    }
-  };
-
   const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x0a0b0c0d]).buffer)[0] === 0x0d;
 
   function clone(obj) {
@@ -201,6 +164,7 @@
   const gazeEnabledInput = document.getElementById('gazeEnabled');
   const gazeEnabledLabel = document.getElementById('gazeEnabledLabel');
   const autoDetectBtn = document.getElementById('autoDetectBtn');
+  const smartSnapBtn = document.getElementById('smartSnapBtn');
   const hoverEffectSelect = document.getElementById('hoverEffect');
   const framingModeSelect = document.getElementById('framingMode');
   const scanlineModeInput = document.getElementById('scanlineMode');
@@ -261,7 +225,9 @@
     animateOnRefresh: true,
     pendingIntroScatter: false,
     calibrating: false,
-    calTool: 'handles', // 'handles' | 'paint' | 'erase'
+    calTool: 'handles', // 'handles' | 'paint' | 'erase' | 'snap'
+    snapPoints: [],
+    lastDetectionInfo: null,
     brushSize: 18, // in native image pixels
     debug: false,
     uiHidden: false,
@@ -294,7 +260,7 @@
     // Interactive cursor hover effect
     hoverEffect: 'bubble', // 'off' | 'bubble' | 'ripple' | 'magnet' | 'glow' | 'swirl'
     hoverRadius: 120,
-    hoverStrength: 0.75,
+    hoverStrength: 1.05,
 
     // Calibration data (normalized coordinates)
     calibration: makeDefaultRadhaKrishnaCalibration(),
@@ -345,7 +311,12 @@
       curY: 0,
       intensity: 0,
       velX: 0,
-      velY: 0
+      velY: 0,
+      wavePhase: 0,
+      lastSpawnX: -999,
+      lastSpawnY: -999,
+      pulseWaves: [], // light hover trail rings
+      clickWaves: []  // dramatic physical 3D double-ring shockwaves spawned on click/tap!
     },
 
     // Viewport layout
@@ -1094,129 +1065,24 @@
   }
 
   /* =========================================================================
-   * Auto Eye Detection via Lazy-Loaded MediaPipe Face Landmarker
+   * 3-Stage Hybrid Auto Eye Detection (delegates cleanly to eyeDetector.js)
+   *   Stage 1: MediaPipe Face Landmarker
+   *   Stage 2: Padded-Canvas MediaPipe Retry (~40% padding)
+   *   Stage 3: Pure-JS Offline Eye-Only Pair Detector (works offline!)
    * Safe fallback: never crashes and never overwrites working calibration.
    * ========================================================================= */
-  let mpFaceLandmarker = null;
-  let mpLoadingPromise = null;
-
-  function withTimeout(promise, ms, label) {
-    return new Promise((resolve, reject) => {
-      const tid = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
-      promise.then(
-        val => { clearTimeout(tid); resolve(val); },
-        err => { clearTimeout(tid); reject(err); }
-      );
-    });
-  }
-
-  async function ensureFaceLandmarker() {
-    if (mpFaceLandmarker) return mpFaceLandmarker;
-    if (mpLoadingPromise) return mpLoadingPromise;
-
-    mpLoadingPromise = (async () => {
-      const mod = await withTimeout(import(MEDIAPIPE_BUNDLE_URL), 12000, 'MediaPipe import');
-      const FilesetResolver = mod.FilesetResolver;
-      const FaceLandmarker = mod.FaceLandmarker;
-      if (!FilesetResolver || !FaceLandmarker) {
-        throw new Error('MediaPipe exports missing');
-      }
-      const vision = await withTimeout(FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL), 15000, 'WASM init');
-      let landmarker;
-      try {
-        landmarker = await withTimeout(FaceLandmarker.createFromOptions(vision, {
-          baseOptions: { modelAssetPath: MEDIAPIPE_MODEL_URL, delegate: 'GPU' },
-          runningMode: 'IMAGE',
-          numFaces: 1
-        }), 20000, 'FaceLandmarker GPU init');
-      } catch (_) {
-        landmarker = await withTimeout(FaceLandmarker.createFromOptions(vision, {
-          baseOptions: { modelAssetPath: MEDIAPIPE_MODEL_URL, delegate: 'CPU' },
-          runningMode: 'IMAGE',
-          numFaces: 1
-        }), 25000, 'FaceLandmarker CPU init');
-      }
-      mpFaceLandmarker = landmarker;
-      return landmarker;
-    })();
-
-    try {
-      return await mpLoadingPromise;
-    } catch (err) {
-      // Allow future manual retries if network comes back online
-      mpLoadingPromise = null;
-      throw err;
-    }
-  }
-
-  function extractEyeFromLandmarks(landmarks, spec, natW, natH) {
-    const pt = (idx) => {
-      const lm = landmarks[idx];
-      return { x: clamp(lm.x, 0.005, 0.995), y: clamp(lm.y, 0.005, 0.995) };
-    };
-    const outer = pt(spec.outer);
-    const inner = pt(spec.inner);
-    const upper = spec.upperCurve.map(pt);
-    const lower = spec.lowerCurve.map(pt);
-    const contour = spec.contour.map(pt);
-
-    // Iris center & radius (normalized to image width)
-    const ic = landmarks[spec.irisCenter] ? pt(spec.irisCenter) : {
-      x: (outer.x + inner.x) * 0.5,
-      y: (pt(spec.upper).y + pt(spec.lower).y) * 0.5
-    };
-    let radiusSum = 0;
-    let radiusCnt = 0;
-    const aspectY = natH / Math.max(1, natW);
-    for (const ri of spec.irisRing) {
-      if (!landmarks[ri]) continue;
-      const rp = pt(ri);
-      radiusSum += Math.hypot(rp.x - ic.x, (rp.y - ic.y) * aspectY);
-      radiusCnt++;
-    }
-    const fallbackR = Math.abs(inner.x - outer.x) * 0.21;
-    const irisR = clamp(radiusCnt > 0 ? radiusSum / radiusCnt : fallbackR, 0.008, 0.14);
-
-    // Safe skin-sample box placed just above the upper lid, clamped safely below eyebrow landmarks
-    const eyeWidth = Math.max(0.02, Math.abs(inner.x - outer.x));
-    const upperCenter = pt(spec.upper);
-    const upperLidY = Math.min(upperCenter.y, ...upper.map(p => p.y));
-    const browYs = spec.browLower.map(i => landmarks[i] ? landmarks[i].y : upperLidY - eyeWidth * 0.55);
-    const browLowerY = Math.max(...browYs);
-    const avail = upperLidY - browLowerY;
-
-    const sbW = clamp(eyeWidth * 0.44, 0.025, 0.16);
-    const sbX = clamp(upperCenter.x - sbW * 0.5, 0.005, 0.995 - sbW);
-    let sbH;
-    let sbY;
-    if (avail > 0.014) {
-      sbH = clamp(avail * 0.44, 0.012, 0.036);
-      const minY = browLowerY + Math.max(0.003, avail * 0.20);
-      const maxY = upperLidY - Math.max(0.003, avail * 0.16) - sbH;
-      sbY = clamp(browLowerY + (avail - sbH) * 0.56, minY, Math.max(minY, maxY));
-    } else {
-      sbH = 0.014;
-      sbY = clamp(upperLidY - 0.024, Math.max(0.005, browLowerY + 0.002), Math.max(0.005, upperLidY - 0.018));
-    }
-
-    return {
-      outer,
-      upper,
-      inner,
-      lower,
-      contour,
-      iris: { x: ic.x, y: ic.y, r: irisR },
-      skinBox: { x: sbX, y: sbY, w: sbW, h: sbH }
-    };
-  }
-
-  async function runAutoDetectEyes({ manual = false } = {}) {
+  async function runAutoDetectEyes({ manual = false, skipMediaPipe = false } = {}) {
     if (!state.imageLoaded || !origCanvas.width || !origCanvas.height) {
-      return { ok: false, reason: 'no_image', faces: 0 };
+      return { ok: false, stage: 0, reason: 'no_image' };
+    }
+    if (!window.EyeDetector) {
+      showToast('Eye detector module unavailable — use Calibrate [C].', 3000);
+      return { ok: false, stage: 0, reason: 'missing_module' };
     }
     if (state.detectingEyes) {
-      return { ok: false, reason: 'busy', faces: 0 };
+      return { ok: false, stage: 0, reason: 'busy' };
     }
+
     const token = state.imageLoadToken;
     state.detectingEyes = true;
     if (autoDetectBtn) {
@@ -1224,53 +1090,67 @@
       autoDetectBtn.textContent = 'Detecting…';
     }
     if (manual) {
-      calSaveStatus.textContent = 'Loading MediaPipe detector…';
+      calSaveStatus.textContent = 'Detecting eyes (3-stage hybrid)…';
     }
 
     try {
-      const landmarker = await ensureFaceLandmarker();
-      // Abort if user switched images while CDN/model was downloading
+      const result = await window.EyeDetector.detectEyesHybrid(origCanvas, { skipMediaPipe });
       if (token !== state.imageLoadToken) {
-        return { ok: false, reason: 'stale', faces: 0 };
+        return { ok: false, stage: 0, reason: 'stale' };
       }
-      const result = landmarker.detect(origCanvas);
-      const faces = result && Array.isArray(result.faceLandmarks) ? result.faceLandmarks : [];
-      if (!faces.length || faces[0].length < 468) {
-        calSaveStatus.textContent = 'No face found — fine-tune manually';
-        showToast('No face detected — fine-tune eyes in Calibrate [C].', 3200);
-        return { ok: false, reason: 'no_face', faces: 0 };
-      }
+      state.lastDetectionInfo = result;
 
-      const lm = faces[0];
-      const leftEye = extractEyeFromLandmarks(lm, MP_EYES.left, state.natW, state.natH);
-      const rightEye = extractEyeFromLandmarks(lm, MP_EYES.right, state.natW, state.natH);
-
-      if (leftEye && rightEye && hasValidCalibrationShape({ eyes: { left: leftEye, right: rightEye } })) {
-        state.calibration.eyes.left = leftEye;
-        state.calibration.eyes.right = rightEye;
+      if (result && result.ok && hasValidCalibrationShape({ eyes: result.eyes })) {
+        state.calibration.eyes.left = result.eyes.left;
+        state.calibration.eyes.right = result.eyes.right;
         rebuildAllEyeCaches();
         mosaicEngine.eyeRects = computeEyeCellRects();
         scheduleSaveCalibration(true);
-        calSaveStatus.textContent = 'Eyes auto-detected & saved';
-        showToast('Eyes auto-detected! Fine-tune in Calibrate [C].', 2800);
-        return { ok: true, reason: 'detected', faces: faces.length };
+
+        if (result.stage === 1 || result.stage === 2) {
+          calSaveStatus.textContent = `Eyes auto-detected (MediaPipe S${result.stage})`;
+          showToast('Eyes auto-detected (MediaPipe).', 2800);
+        } else {
+          calSaveStatus.textContent = `Eyes detected (Eye-Only · ${Math.round(result.confidence * 100)}% conf · ${result.elapsedMs} ms)`;
+          showToast('Eyes detected (Eye-Only mode) — adjust in Calibrate [C] if needed.', 3400);
+        }
+        return result;
       }
-      showToast('Invalid landmarks returned — fine-tune in Calibrate [C].', 3000);
-      return { ok: false, reason: 'invalid_landmarks', faces: faces.length };
+
+      calSaveStatus.textContent = 'Low confidence — use 2-Click Snap';
+      showToast('Could not lock onto eyes automatically — use 2-Click Snap in Calibrate [C].', 3800);
+      return result || { ok: false, stage: 0, reason: 'failed' };
     } catch (err) {
-      // Safe graceful fallback: never crash, never touch existing calibration
       if (token === state.imageLoadToken) {
-        calSaveStatus.textContent = 'Auto-detect unavailable — kept saved alignment';
-        showToast('Auto-Detect unavailable offline — fine-tune in Calibrate [C].', 3400);
+        calSaveStatus.textContent = 'Detection error — kept saved alignment';
+        showToast('Could not lock onto eyes automatically — use 2-Click Snap in Calibrate [C].', 3800);
       }
-      return { ok: false, reason: 'error', error: String(err && err.message || err), faces: 0 };
+      return { ok: false, stage: 0, reason: 'error', error: String(err && err.message || err) };
     } finally {
       state.detectingEyes = false;
       if (autoDetectBtn) {
         autoDetectBtn.disabled = false;
-        autoDetectBtn.textContent = 'Auto-Detect Eyes';
+        autoDetectBtn.textContent = 'Auto-Detect';
       }
     }
+  }
+
+  function startSmartSnapMode() {
+    state.snapPoints = [];
+    state.calTool = 'snap';
+    document.querySelectorAll('[data-cal-tool]').forEach(b => b.classList.remove('active'));
+    if (smartSnapBtn) smartSnapBtn.classList.add('active');
+    calSaveStatus.textContent = '2-Click Snap: click Left pupil, then Right pupil';
+    showToast('2-Click Snap: click Left pupil, then Right pupil.', 3200);
+  }
+
+  function exitSmartSnapMode() {
+    state.snapPoints = [];
+    if (state.calTool === 'snap') state.calTool = 'handles';
+    if (smartSnapBtn) smartSnapBtn.classList.remove('active');
+    document.querySelectorAll('[data-cal-tool]').forEach(b => {
+      b.classList.toggle('active', b.dataset.calTool === state.calTool);
+    });
   }
 
   function updateCalSwatches() {
@@ -2547,12 +2427,12 @@
     return drawn;
   }
 
-  // Hover pointer coordinates stored in drawRect-relative CSS pixels (resolution-independent)
+  // Hover pointer coordinates stored in drawRect-relative CSS pixels (snappy live tracking!)
   function updateHoverPointer(dt, dr) {
     const h = state.hover;
     const effectOn = state.hoverEffect !== 'off' && state.hoverStrength > 0.01 && !state.calibrating;
     const targetIntensity = (effectOn && state.pointer.inside) ? 1.0 : 0.0;
-    const follow = 1 - Math.exp(-dt * 12.0);
+    const follow = 1 - Math.exp(-dt * (targetIntensity > h.intensity ? 22.0 : 9.0));
     h.intensity = lerp(h.intensity, targetIntensity, follow);
     if (h.intensity < 0.005 && targetIntensity === 0) h.intensity = 0;
 
@@ -2560,16 +2440,102 @@
     const ty = state.pointer.screenY - dr.y;
     const prevX = h.curX;
     const prevY = h.curY;
-    if (h.intensity < 0.05 && targetIntensity === 1.0) {
+    if (h.intensity < 0.08 && targetIntensity === 1.0) {
       h.curX = tx;
       h.curY = ty;
     } else {
-      const pFollow = 1 - Math.exp(-dt * 18.0);
+      // Snappy direct follow so viewers immediately see zero-lag cursor tracking!
+      const pFollow = 1 - Math.exp(-dt * 34.0);
       h.curX = lerp(h.curX, tx, pFollow);
       h.curY = lerp(h.curY, ty, pFollow);
     }
     h.velX = (h.curX - prevX) / Math.max(0.004, dt);
     h.velY = (h.curY - prevY) / Math.max(0.004, dt);
+    const speed = Math.hypot(h.velX, h.velY);
+    h.wavePhase += dt * (2.6 + clamp(speed / 450, 0, 2.2));
+
+    // Spawn expanding shockwave ring smoothly when cursor moves meaningfully (never automated!)
+    if (effectOn && state.pointer.inside) {
+      const moved = Math.hypot(h.curX - h.lastSpawnX, h.curY - h.lastSpawnY);
+      if (moved > 42 && h.pulseWaves.length < 4) {
+        h.pulseWaves.push({
+          x: h.curX,
+          y: h.curY,
+          age: 0,
+          maxAge: 0.68,
+          maxR: state.hoverRadius * 1.18
+        });
+        h.lastSpawnX = h.curX;
+        h.lastSpawnY = h.curY;
+      }
+    }
+    for (let i = h.pulseWaves.length - 1; i >= 0; i--) {
+      h.pulseWaves[i].age += dt;
+      if (h.pulseWaves[i].age >= h.pulseWaves[i].maxAge) {
+        h.pulseWaves.splice(i, 1);
+      }
+    }
+    for (let i = h.clickWaves.length - 1; i >= 0; i--) {
+      h.clickWaves[i].age += dt;
+      if (h.clickWaves[i].age >= h.clickWaves[i].maxAge) {
+        h.clickWaves.splice(i, 1);
+      }
+    }
+  }
+
+  function spawnClickShockwave(screenX, screenY, strength = 1.0) {
+    const dr = state.drawRect;
+    const x = screenX - dr.x;
+    const y = screenY - dr.y;
+    if (x < -40 || y < -40 || x > dr.w + 40 || y > dr.h + 40) return;
+    if (state.hover.clickWaves.length >= 4) state.hover.clickWaves.shift();
+    state.hover.clickWaves.push({
+      x,
+      y,
+      age: 0,
+      maxAge: 0.96,
+      maxR: Math.max(175, state.hoverRadius * 1.75),
+      strength: clamp(strength, 0.5, 1.5)
+    });
+  }
+
+  // Signature crisp 4-point cursor sparkle flare matching reference video's live bubble indicator
+  function drawCursorStarFlare(ctx, x, y, radius, alpha, strength) {
+    if (alpha <= 0.02 || strength <= 0.02) return;
+    const s = clamp(strength, 0.25, 1.5);
+    const coreR = Math.max(10, radius * 0.22);
+    const arm = Math.max(11, Math.min(24, radius * 0.145)) * (0.85 + 0.25 * s);
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+
+    // Soft warm-white pin-point core
+    const fg = ctx.createRadialGradient(x, y, 0, x, y, coreR);
+    fg.addColorStop(0, `rgba(255, 248, 238, ${Math.min(0.88, 0.72 * alpha * s)})`);
+    fg.addColorStop(0.28, `rgba(255, 212, 198, ${Math.min(0.45, 0.34 * alpha * s)})`);
+    fg.addColorStop(1, 'rgba(255, 212, 198, 0)');
+    ctx.fillStyle = fg;
+    ctx.beginPath();
+    ctx.arc(x, y, coreR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Crisp slender 4-point cross sparkle right at exact cursor coordinate
+    ctx.strokeStyle = `rgba(255, 250, 242, ${Math.min(0.95, 0.85 * alpha)})`;
+    ctx.lineWidth = 1.6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(x - arm, y); ctx.lineTo(x + arm, y);
+    ctx.moveTo(x, y - arm); ctx.lineTo(x, y + arm);
+    ctx.stroke();
+
+    // Tiny subtle curved glass crest highlight along the upper-inner bubble dome
+    ctx.strokeStyle = `rgba(255, 236, 224, ${Math.min(0.42, 0.26 * alpha * s)})`;
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    ctx.arc(x, y, radius * 0.80, Math.PI * 1.12, Math.PI * 1.88);
+    ctx.stroke();
+
+    ctx.restore();
   }
 
   function renderMosaic(ctx, dr, dt, nowSec, isDots, stageUpdated) {
@@ -2673,7 +2639,7 @@
     }
 
     // ------------------------------------------------------------------
-    // 3. Localized Cursor Hover Effects (only inside dirty bounding box!)
+    // 3. Localized Cursor Hover + Physical 3D Double-Ring Click Shockwaves
     // ------------------------------------------------------------------
     const h = state.hover;
     const effect = state.hoverEffect;
@@ -2683,35 +2649,66 @@
     const radPx = state.hoverRadius * dpr;
     const strength = state.hoverStrength;
     const hoverActive = (effect !== 'off' && strength > 0.01 && h.intensity > 0.005);
+    const hasClickWaves = h.clickWaves.length > 0;
+
+    // Precompute active click wave parameters once per frame (in framebuffer px)
+    const activeWaves = hasClickWaves ? h.clickWaves.map(w => {
+      const p = clamp(w.age / w.maxAge, 0, 1);
+      const easeOut = 1 - Math.pow(1 - p, 2.25);
+      const ringR = (10 + easeOut * w.maxR) * dpr;
+      const bandW = (20 + p * 18) * dpr;
+      const ringR2 = ringR - 36 * dpr;
+      const env = Math.pow(1 - p, 1.12) * Math.min(1, p / 0.06 + 0.35);
+      return {
+        cx: w.x * dpr,
+        cy: w.y * dpr,
+        p,
+        ringR,
+        ringR2,
+        bandW,
+        env: env * w.strength,
+        outerReach: ringR + bandW * 2.1
+      };
+    }) : null;
 
     let hoverDirtyUpload = null;
-    if (hoverActive || mosaicEngine.hoverWasActive) {
+    if (hoverActive || hasClickWaves || mosaicEngine.hoverWasActive) {
       const avgCw = bufW / cols;
       const avgCh = bufH / rows;
-      const maxDispPad = Math.ceil(28 * dpr * strength + Math.max(cw, ch) * 2);
-
-      let curBox = null;
-      if (hoverActive) {
-        const c0 = clamp(Math.floor((hx - radPx - maxDispPad) / avgCw), 0, cols - 1);
-        const c1 = clamp(Math.ceil((hx + radPx + maxDispPad) / avgCw), 0, cols - 1);
-        const r0 = clamp(Math.floor((hy - radPx - maxDispPad) / avgCh), 0, rows - 1);
-        const r1 = clamp(Math.ceil((hy + radPx + maxDispPad) / avgCh), 0, rows - 1);
-        curBox = [c0, r0, c1, r1];
-      }
+      const maxDispPad = Math.ceil(52 * dpr * Math.max(1, strength) + Math.max(cw, ch) * 3);
 
       let u0 = cols, u1 = -1, v0 = rows, v1 = -1;
-      for (const box of [mosaicEngine.prevHoverRect, curBox]) {
-        if (!box) continue;
-        if (box[0] < u0) u0 = box[0];
-        if (box[1] < v0) v0 = box[1];
-        if (box[2] > u1) u1 = box[2];
-        if (box[3] > v1) v1 = box[3];
+      const growBox = (cx, cy, r) => {
+        const c0 = clamp(Math.floor((cx - r) / avgCw), 0, cols - 1);
+        const c1 = clamp(Math.ceil((cx + r) / avgCw), 0, cols - 1);
+        const r0 = clamp(Math.floor((cy - r) / avgCh), 0, rows - 1);
+        const r1 = clamp(Math.ceil((cy + r) / avgCh), 0, rows - 1);
+        if (c0 < u0) u0 = c0;
+        if (r0 < v0) v0 = r0;
+        if (c1 > u1) u1 = c1;
+        if (r1 > v1) v1 = r1;
+      };
+
+      if (mosaicEngine.prevHoverRect) {
+        const pb = mosaicEngine.prevHoverRect;
+        if (pb[0] < u0) u0 = pb[0];
+        if (pb[1] < v0) v0 = pb[1];
+        if (pb[2] > u1) u1 = pb[2];
+        if (pb[3] > v1) v1 = pb[3];
+      }
+      if (hoverActive) {
+        growBox(hx, hy, radPx + maxDispPad);
+      }
+      if (activeWaves) {
+        for (const w of activeWaves) {
+          growBox(w.cx, w.cy, w.outerReach + Math.max(cw, ch) * 2);
+        }
       }
 
       if (u1 >= u0 && v1 >= v0) {
         const clampedDt = Math.min(dt, 0.033);
-        const k = 42.0;
-        const damp = Math.exp(-clampedDt * 11.5);
+        const k = 48.0;
+        const damp = Math.exp(-clampedDt * 12.2);
         const { dispX, dispY, dispVx, dispVy, glowAmt } = particleSys;
         const radSq = radPx * radPx;
         const cellX = mosaicEngine.cellX;
@@ -2741,35 +2738,73 @@
                 const ny = dy * invD;
 
                 if (effect === 'bubble') {
-                  // Tight convex 3D spherical dome/lens matching crisp glass refraction over scanlines
                   const normD = dist / Math.max(1, radPx);
-                  const dome = Math.sin(normD * Math.PI) * (1 - normD * 0.22);
-                  const mag = 30 * dpr * strength * h.intensity * dome;
-                  tx = nx * mag;
-                  ty = ny * mag;
-                  // Crisp pinpoint highlight at center + soft sheen along upper-inner dome
-                  const centerPin = normD < 0.34 ? Math.pow(1 - normD / 0.34, 1.8) * 0.92 : 0;
-                  tGlow = (centerPin + Math.sin(normD * Math.PI) * 0.20) * h.intensity;
+                  const pulse = 0.88 + 0.12 * Math.sin(h.wavePhase * 1.45);
+                  const activeEdge = normD / Math.max(0.68, pulse);
+                  const ridge = Math.sin(clamp(normD, 0, 1) * Math.PI);
+                  const hollowPush = Math.pow(ridge, 0.74) * (1 - 0.16 * normD);
+                  const mag = (32 * dpr * strength * h.intensity) * hollowPush;
+                  const dragX = clamp(h.velX / 900, -1, 1) * 5 * dpr * (1 - normD);
+                  const dragY = clamp(h.velY / 900, -1, 1) * 5 * dpr * (1 - normD);
+                  tx += nx * mag - dragX;
+                  ty += ny * mag - dragY;
+                  const crest = Math.exp(-Math.pow((activeEdge - 0.78) / 0.16, 2)) * 0.82;
+                  const innerDip = Math.exp(-Math.pow((normD - 0.36) / 0.20, 2)) * -0.35;
+                  const centerGlow = normD < 0.22 ? Math.pow(1 - normD / 0.22, 1.6) * 0.85 : 0;
+                  tGlow += (crest + innerDip + centerGlow) * h.intensity;
                 } else if (effect === 'ripple') {
                   const wave = 0.65 + 0.35 * Math.sin((dist / Math.max(1, radPx)) * Math.PI * 2.4 - nowSec * 5.2);
                   const mag = 22 * dpr * strength * falloff * wave;
-                  tx = nx * mag;
-                  ty = ny * mag;
-                  tGlow = falloff * (0.36 + 0.22 * wave);
+                  tx += nx * mag;
+                  ty += ny * mag;
+                  tGlow += falloff * (0.36 + 0.22 * wave);
                 } else if (effect === 'magnet') {
                   const pull = Math.min(dist * 0.48, 22 * dpr * strength) * falloff;
-                  tx = -nx * pull;
-                  ty = -ny * pull;
-                  tGlow = falloff * 0.42;
+                  tx += -nx * pull;
+                  ty += -ny * pull;
+                  tGlow += falloff * 0.42;
                 } else if (effect === 'glow') {
-                  tGlow = falloff * 0.72;
+                  tGlow += falloff * 0.72;
                 } else if (effect === 'swirl') {
                   const twist = 20 * dpr * strength * falloff;
                   const pull = 5 * dpr * strength * falloff;
-                  tx = (-ny * twist) - nx * pull;
-                  ty = (nx * twist) - ny * pull;
-                  tGlow = falloff * 0.44;
+                  tx += (-ny * twist) - nx * pull;
+                  ty += (nx * twist) - ny * pull;
+                  tGlow += falloff * 0.44;
                 }
+              }
+            }
+
+            // Physical 3D expanding double-ring water shockwave on CLICK (matching reference video f337..f409!)
+            if (activeWaves) {
+              for (let wi = 0; wi < activeWaves.length; wi++) {
+                const w = activeWaves[wi];
+                const dx = homeX - w.cx;
+                const dy = homeY - w.cy;
+                const dSq = dx * dx + dy * dy;
+                if (dSq > w.outerReach * w.outerReach) continue;
+                const dist = Math.sqrt(dSq);
+                const invD = dist > 0.5 ? 1 / dist : 0;
+                const nx = dx * invD;
+                const ny = dy * invD;
+
+                // Primary expanding ring crest + deep parted shadow trough inside!
+                const off1 = dist - w.ringR;
+                const d1 = off1 / w.bandW;
+                const g1 = Math.exp(-d1 * d1);
+                // Trailing secondary inner ring (double-ripple pond effect like f377!)
+                let g2 = 0;
+                if (w.ringR2 > 6) {
+                  const d2 = (dist - w.ringR2) / (w.bandW * 0.85);
+                  g2 = Math.exp(-d2 * d2) * 0.56;
+                }
+                const trough = Math.exp(-Math.pow((off1 + w.bandW * 0.96) / (w.bandW * 0.75), 2)) * 0.58;
+
+                // Strong radial bend pushes scanlines cleanly outward along the shockwave ring!
+                const wMag = (46 * dpr * w.env) * (g1 + g2 * 0.68);
+                tx += nx * wMag;
+                ty += ny * wMag;
+                tGlow += (g1 * 1.25 + g2 * 0.68 - trough) * w.env;
               }
             }
 
@@ -2779,7 +2814,7 @@
             dispVy[i] = vyNew;
             dispX[i] += vxNew * clampedDt;
             dispY[i] += vyNew * clampedDt;
-            glowAmt[i] = lerp(glowAmt[i], tGlow, 1 - Math.exp(-clampedDt * 12));
+            glowAmt[i] = lerp(glowAmt[i], tGlow, 1 - Math.exp(-clampedDt * 18));
 
             const err = Math.abs(dispX[i]) + Math.abs(dispY[i]) + Math.abs(glowAmt[i]) * 8 +
               (Math.abs(vxNew) + Math.abs(vyNew)) * 0.04;
@@ -2792,7 +2827,7 @@
         const px1 = clamp((u1 + 1 < cols ? cellX[u1 + 1] : bufW) + Math.ceil(cw), 0, bufW);
         const py1 = clamp((v1 + 1 < rows ? cellY[v1 + 1] : bufH) + Math.ceil(ch), 0, bufH);
 
-        if (maxDispErr < 0.14 && !hoverActive) {
+        if (maxDispErr < 0.14 && !hoverActive && !hasClickWaves) {
           for (let r = v0; r <= v1; r++) {
             const rowBase = r * cols;
             for (let c = u0; c <= u1; c++) {
@@ -2823,8 +2858,8 @@
             for (let c = bc0; c <= bc1; c++) {
               const i = rowBase + c;
               const p = i * 4;
-              // Chroma-preserving hover radiance lift (exact hue locked!)
-              const gain = 1.0 + glowAmt[i] * 0.48 * strength;
+              // Chroma-preserving hover radiance lift (allows gentle inner bubble shading dip too!)
+              const gain = clamp(1.0 + glowAmt[i] * 0.56 * strength, 0.52, 2.05);
               if (!mapCellColor(pixels[p], pixels[p + 1], pixels[p + 2], cutoff, lut, gain, tmpRgb)) continue;
               const cr = tmpRgb[0], cg = tmpRgb[1], cb = tmpRgb[2];
 
@@ -2874,22 +2909,68 @@
     ctx.drawImage(gridCacheCanvas, dr.x, dr.y, dr.w, dr.h);
     compositeOpticalBloom(ctx, dr);
 
-    // Subtle crisp glass pinpoint flare on Bubble Lens center
-    if (effect === 'bubble' && hoverActive && strength > 0.05) {
-      const fx = dr.x + h.curX;
-      const fy = dr.y + h.curY;
-      const flareR = Math.max(10, state.hoverRadius * 0.24);
+    // Crisp luminous outer wave crest + 4-point click starburst matching reference video (f337..f409!)
+    if (activeWaves) {
       ctx.save();
       ctx.globalCompositeOperation = 'screen';
-      const fg = ctx.createRadialGradient(fx, fy, 0, fx, fy, flareR);
-      fg.addColorStop(0, `rgba(255, 245, 232, ${0.42 * h.intensity * Math.min(1, strength)})`);
-      fg.addColorStop(0.4, `rgba(255, 224, 200, ${0.14 * h.intensity * Math.min(1, strength)})`);
-      fg.addColorStop(1, 'rgba(255, 224, 200, 0)');
-      ctx.fillStyle = fg;
-      ctx.beginPath();
-      ctx.arc(fx, fy, flareR, 0, Math.PI * 2);
-      ctx.fill();
+      for (const w of activeWaves) {
+        const cx = dr.x + w.cx / dpr;
+        const cy = dr.y + w.cy / dpr;
+        const rr = w.ringR / dpr;
+        const rr2 = w.ringR2 / dpr;
+        const fade = Math.pow(1 - w.p, 1.25);
+
+        // Luminous lead crest ring
+        ctx.strokeStyle = `rgba(255, 240, 224, ${0.62 * fade})`;
+        ctx.lineWidth = Math.max(1.2, 3.4 * (1 - w.p * 0.65));
+        ctx.beginPath();
+        ctx.arc(cx, cy, rr, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Subtle secondary trailing inner ring
+        if (rr2 > 6) {
+          ctx.strokeStyle = `rgba(255, 228, 212, ${0.34 * fade})`;
+          ctx.lineWidth = Math.max(0.8, 2.0 * (1 - w.p * 0.6));
+          ctx.beginPath();
+          ctx.arc(cx, cy, rr2, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+
+        // Crisp 4-point starburst flash at click origin (lasts first ~45% of wave!)
+        if (w.p < 0.45) {
+          const sAlpha = Math.pow(1 - w.p / 0.45, 1.4);
+          drawCursorStarFlare(ctx, cx, cy, state.hoverRadius * (0.65 + 0.55 * w.p), sAlpha, 1.25);
+        }
+      }
       ctx.restore();
+    }
+
+    // Crisp unmistakable cursor-tracking visuals (4-point star + trailing move shockwaves!)
+    if (hoverActive && strength > 0.05) {
+      const fx = dr.x + h.curX;
+      const fy = dr.y + h.curY;
+      // Draw subtle expanding rings spawned by real cursor movement
+      if (h.pulseWaves.length > 0 && (effect === 'bubble' || effect === 'ripple')) {
+        ctx.save();
+        ctx.globalCompositeOperation = 'screen';
+        for (const pw of h.pulseWaves) {
+          const p = pw.age / pw.maxAge;
+          const rr = 14 + p * pw.maxR;
+          const fade = (1 - p) * (1 - p) * 0.36 * Math.min(1.2, strength);
+          ctx.strokeStyle = `rgba(255, 232, 214, ${fade})`;
+          ctx.lineWidth = 2.2 * (1 - p * 0.6);
+          ctx.beginPath();
+          ctx.arc(dr.x + pw.x, dr.y + pw.y, rr, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+      if (effect === 'bubble') {
+        drawCursorStarFlare(ctx, fx, fy, state.hoverRadius, h.intensity, strength);
+      } else {
+        // Subtle crisp star dot for Ripple/Magnet/Glow/Swirl so cursor is always unmistakably live
+        drawCursorStarFlare(ctx, fx, fy, state.hoverRadius * 0.65, h.intensity * 0.72, strength * 0.8);
+      }
     }
   }
 
@@ -2901,6 +2982,39 @@
     updateHoverPointer(dt, dr);
     const h = state.hover;
     const effect = state.hoverEffect;
+    // Render active dramatic click shockwaves in Full Color mode too!
+    if (h.clickWaves.length > 0 && !state.calibrating) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      for (const w of h.clickWaves) {
+        const p = clamp(w.age / w.maxAge, 0, 1);
+        const easeOut = 1 - Math.pow(1 - p, 2.25);
+        const rr = 10 + easeOut * w.maxR;
+        const rr2 = rr - 34;
+        const fade = Math.pow(1 - p, 1.2);
+        const cx = dr.x + w.x;
+        const cy = dr.y + w.y;
+
+        ctx.strokeStyle = `rgba(255, 240, 226, ${0.58 * fade})`;
+        ctx.lineWidth = Math.max(1.2, 3.6 * (1 - p * 0.65));
+        ctx.beginPath();
+        ctx.arc(cx, cy, rr, 0, Math.PI * 2);
+        ctx.stroke();
+
+        if (rr2 > 6) {
+          ctx.strokeStyle = `rgba(255, 226, 210, ${0.30 * fade})`;
+          ctx.lineWidth = Math.max(0.8, 2.0 * (1 - p * 0.6));
+          ctx.beginPath();
+          ctx.arc(cx, cy, rr2, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        if (p < 0.45) {
+          drawCursorStarFlare(ctx, cx, cy, state.hoverRadius * (0.65 + 0.55 * p), Math.pow(1 - p / 0.45, 1.4), 1.2);
+        }
+      }
+      ctx.restore();
+    }
+
     if (effect === 'off' || state.calibrating || h.intensity < 0.01 || state.hoverStrength < 0.01) return;
 
     const sx = dr.x + h.curX;
@@ -2937,21 +3051,24 @@
       const srcR = r * 0.65 * Math.min(scaleX, scaleY);
 
       if (effect === 'bubble' || effect === 'magnet' || effect === 'swirl') {
-        const half = Math.ceil(r * 0.72);
+        const half = Math.ceil(r * 0.82);
         ctx.save();
         ctx.beginPath();
         ctx.arc(sx, sy, half, 0, Math.PI * 2);
         ctx.clip();
-        ctx.globalAlpha = (effect === 'bubble' ? 0.34 : 0.22) * str * inten;
+        ctx.globalAlpha = (effect === 'bubble' ? 0.58 : 0.28) * str * inten;
         ctx.translate(sx, sy);
-        if (effect === 'swirl') ctx.rotate(Math.sin(nowSec * 1.6) * 0.045 * str);
-        else ctx.scale(effect === 'bubble' ? 1.07 : Math.min(1.05, 1 + 0.015 * str), effect === 'bubble' ? 1.07 : Math.min(1.05, 1 + 0.015 * str));
+        if (effect === 'swirl') ctx.rotate(Math.sin(nowSec * 1.6) * 0.05 * str);
+        else ctx.scale(effect === 'bubble' ? 1.12 : Math.min(1.06, 1 + 0.02 * str), effect === 'bubble' ? 1.12 : Math.min(1.06, 1 + 0.02 * str));
         ctx.drawImage(
           stageCanvas,
           srcX - srcR, srcY - srcR, srcR * 2, srcR * 2,
           -half, -half, half * 2, half * 2
         );
         ctx.restore();
+        if (effect === 'bubble') {
+          drawCursorStarFlare(ctx, sx, sy, r * 0.92, inten, str);
+        }
       } else {
         // Gentle expanding concentric water-ripple highlight rings
         const ringAlpha = 0.14 * str * inten;
@@ -3252,8 +3369,26 @@
       });
     }
 
+    // 2-Click Smart Snap visual marker & guide
+    if (state.calTool === 'snap') {
+      for (let i = 0; i < state.snapPoints.length; i++) {
+        const sp = normToScreen(state.snapPoints[i].x, state.snapPoints[i].y);
+        drawHandle(ctx, sp.x, sp.y, 7, '#ffd45c', 'rgba(255, 212, 92, 0.35)');
+      }
+      if (state.hoverPos) {
+        const label = state.snapPoints.length === 0 ? 'Click Left pupil' : 'Click Right pupil';
+        ctx.save();
+        ctx.font = '11px "Cascadia Mono", Consolas, monospace';
+        ctx.fillStyle = 'rgba(12, 8, 12, 0.85)';
+        ctx.fillRect(state.hoverPos.x + 12, state.hoverPos.y - 24, 134, 20);
+        ctx.fillStyle = '#ffd45c';
+        ctx.fillText(label, state.hoverPos.x + 18, state.hoverPos.y - 10);
+        ctx.restore();
+      }
+    }
+
     // Live circular brush cursor when painting/erasing Protect Mask
-    if (!handlesMode && state.hoverPos) {
+    if ((state.calTool === 'paint' || state.calTool === 'erase') && state.hoverPos) {
       const brushScreenR = (state.brushSize / state.natW) * dr.w;
       ctx.save();
       ctx.strokeStyle = state.calTool === 'paint' ? '#4ce8ff' : '#ff6b81';
@@ -3340,6 +3475,29 @@
     const sx = ev.clientX - rect.left;
     const sy = ev.clientY - rect.top;
     const n = screenToNorm(sx, sy);
+
+    if (state.calTool === 'snap') {
+      state.snapPoints.push({ x: n.x, y: n.y });
+      if (state.snapPoints.length === 1) {
+        calSaveStatus.textContent = 'Got first pupil — now click the other pupil';
+        showToast('Now click the Right pupil.', 2200);
+      } else if (state.snapPoints.length >= 2 && window.EyeDetector) {
+        const [p1, p2] = state.snapPoints;
+        const snapped = window.EyeDetector.traceEyePairFromPupils(origCanvas, p1, p2);
+        if (snapped && snapped.ok && hasValidCalibrationShape({ eyes: snapped.eyes })) {
+          state.calibration.eyes.left = snapped.eyes.left;
+          state.calibration.eyes.right = snapped.eyes.right;
+          rebuildAllEyeCaches();
+          mosaicEngine.eyeRects = computeEyeCellRects();
+          scheduleSaveCalibration(true);
+          state.lastDetectionInfo = snapped;
+          calSaveStatus.textContent = `2-Click Snap traced (${snapped.elapsedMs} ms)`;
+          showToast('Eyes traced with 2-Click Snap — fine-tune handles if needed.', 2800);
+        }
+        exitSmartSnapMode();
+      }
+      return;
+    }
 
     if (state.calTool === 'paint' || state.calTool === 'erase') {
       overlayCanvas.setPointerCapture(ev.pointerId);
@@ -4266,10 +4424,17 @@
   // Calibration panel controls
   document.querySelectorAll('[data-cal-tool]').forEach(btn => {
     btn.addEventListener('click', () => {
+      exitSmartSnapMode();
       state.calTool = btn.dataset.calTool;
       document.querySelectorAll('[data-cal-tool]').forEach(b => b.classList.toggle('active', b === btn));
     });
   });
+  if (smartSnapBtn) {
+    smartSnapBtn.addEventListener('click', () => {
+      if (state.calTool === 'snap') exitSmartSnapMode();
+      else startSmartSnapMode();
+    });
+  }
 
   const brushSizeInput = document.getElementById('brushSize');
   const brushSizeVal = document.getElementById('brushSizeVal');
@@ -4400,6 +4565,8 @@
       ['brightness', 1.44, '1.44'],
       ['contrast', 1.26, '1.26'],
       ['gamma', 1.18, '1.18'],
+      ['hoverRadius', 120, '120 px'],
+      ['hoverStrength', 1.05, '105%', 100],
       ['blackCutoff', 24, '24']
     ];
     for (const [key, val, label, mult = 1] of sets) {
@@ -4511,6 +4678,10 @@
   displayCanvas.addEventListener('pointerdown', (ev) => {
     state.pointer.isDown = true;
     onPointerMove(ev);
+    // Launch physical 3D double-ring shockwave right at click/tap coordinate!
+    if (!state.calibrating) {
+      spawnClickShockwave(ev.clientX, ev.clientY, Math.max(0.85, state.hoverStrength));
+    }
     // Single tap near bottom edge on touch screens reveals controls cleanly
     if (ev.pointerType === 'touch' && ev.clientY >= state.viewH - 130) {
       wakeUiTemporarily(3200);
@@ -4587,6 +4758,7 @@
       charsetPreset: state.charsetPreset,
       debug: state.debug,
       calibrating: state.calibrating,
+      detectingEyes: state.detectingEyes,
       blinkL: state.blink.leftAmount,
       blinkR: state.blink.rightAmount,
       leftSkinRgb: state.eyeCache.left ? state.eyeCache.left.skin.rgb : null,
@@ -4637,7 +4809,12 @@
       }
     },
     applyClearPortraitLook,
-    autoDetectEyes: (manual = true) => runAutoDetectEyes({ manual }),
+    autoDetectEyes: (manual = true, skipMediaPipe = false) => runAutoDetectEyes({ manual, skipMediaPipe }),
+    triggerClickWave: (nx, ny, strength = 1.05) => {
+      spawnClickShockwave(state.drawRect.x + nx * state.drawRect.w, state.drawRect.y + ny * state.drawRect.h, strength);
+    },
+    getLastDetectionInfo: () => state.lastDetectionInfo,
+    startSmartSnapMode,
     setGazeOffset: (gx, gy) => {
       state.gaze.curX = gx;
       state.gaze.curY = gy;
